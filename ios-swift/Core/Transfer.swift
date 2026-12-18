@@ -117,8 +117,8 @@ public enum FileTransfer {
             )
         )
 
-        let resumeOffset: UInt64
-        while true {
+        var pendingResumeOffset: UInt64?
+        while pendingResumeOffset == nil {
             guard let msg = try await connection.recvMessage() else {
                 throw TransferFailure.peerDisconnected
             }
@@ -135,14 +135,15 @@ public enum FileTransfer {
                 guard offset <= fileSize && offset % UInt64(chunkSize) == 0 else {
                     throw TransferFailure.invalidResumeOffset(offset)
                 }
-                resumeOffset = offset
-                break
+                pendingResumeOffset = offset
             case .error(let code, let message):
                 throw TransferFailure.remoteError(code, message)
             default:
                 throw TransferFailure.unexpectedMessage("\(msg)")
             }
-            if case .fileAccept = msg { break }
+        }
+        guard let resumeOffset = pendingResumeOffset else {
+            throw TransferFailure.peerDisconnected
         }
 
         let handle = try FileHandle(forReadingFrom: fileURL)

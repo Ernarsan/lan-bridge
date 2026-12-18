@@ -119,7 +119,7 @@ public struct SiroccoLogoMark: View {
             }
 
             context.stroke(
-                circle.insetBy(dx: 0.5, dy: 0.5),
+                Path(ellipseIn: rect.insetBy(dx: 0.5, dy: 0.5)),
                 with: .color(SiroccoPalette.goldBright.opacity(0.32)),
                 lineWidth: 1
             )
