@@ -1,6 +1,7 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
+use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -9,6 +10,9 @@ use crate::crypto::{
     InitiatorHandshake, SessionKeys, TrustedPeers, AEAD_TAG_LEN, HELLO_LEN, MAX_FRAME_LEN,
     MAX_PLAINTEXT_LEN,
 };
+
+/// 4-byte wire prefix identifying a 1-step QR mutual pairing request (`"LBP1"`).
+pub const PAIRING_MAGIC: [u8; 4] = *b"LBP1";
 
 pub const MSG_TEXT: u8 = 0x01;
 pub const MSG_FILE_OFFER: u8 = 0x02;
@@ -517,9 +521,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SecureStream<S> {
         identity: &IdentityKeyPair,
         trusted: &TrustedPeers,
     ) -> Result<Self, ProtocolError> {
+        let prefix = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut p = [0u8; 4];
+            read_exact_or_eof(&mut stream, &mut p).await?;
+            Ok::<_, ProtocolError>(p)
+        })
+        .await
+        .map_err(|_| ProtocolError::HandshakeTimeout)??;
+
+        Self::accept_responder_with_prefix(stream, prefix, identity, trusted).await
+    }
+
+    /// Runs the Responder (server) handshake when the first 4 bytes of `CLIENT_HELLO`
+    /// have already been read (used to demultiplex `"LBR1"` transfers from `"LBP1"` pairing).
+    pub async fn accept_responder_with_prefix(
+        mut stream: S,
+        prefix: [u8; 4],
+        identity: &IdentityKeyPair,
+        trusted: &TrustedPeers,
+    ) -> Result<Self, ProtocolError> {
         let keys = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut client_hello = [0u8; HELLO_LEN];
-            read_exact_or_eof(&mut stream, &mut client_hello).await?;
+            client_hello[..4].copy_from_slice(&prefix);
+            read_exact_or_eof(&mut stream, &mut client_hello[4..]).await?;
 
             let (server_hello, keys) = responder_handshake(identity, &client_hello, trusted)?;
             stream.write_all(&server_hello).await?;
@@ -601,6 +625,121 @@ async fn read_exact_or_eof<R: AsyncRead + Unpin>(
         }
         Err(e) => Err(ProtocolError::Io(e)),
     }
+}
+
+/// Decoded payload of a 1-step QR pairing request (`"LBP1"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingRequest {
+    pub token: [u8; 16],
+    pub pubkey: [u8; 32],
+    pub listen_port: u16,
+    pub name: String,
+}
+
+/// Handles a 1-step QR pairing request after the 4-byte `PAIRING_MAGIC` (`"LBP1"`) prefix has been read.
+/// Replies with `LBP1\x01` on success or `LBP1\x00` on invalid token/key.
+pub async fn handle_pairing_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    expected_token: &[u8; 16],
+) -> Result<PairingRequest, ProtocolError> {
+    let parsed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut header = [0u8; 16 + 32 + 2 + 2];
+        read_exact_or_eof(stream, &mut header).await?;
+
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&header[0..16]);
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(&header[16..48]);
+        let listen_port = u16::from_be_bytes([header[48], header[49]]);
+        let name_len = u16::from_be_bytes([header[50], header[51]]) as usize;
+        if name_len > 128 {
+            return Err(ProtocolError::InvalidField(format!(
+                "pairing name too long ({name_len} bytes)"
+            )));
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        if name_len > 0 {
+            read_exact_or_eof(stream, &mut name_bytes).await?;
+        }
+        let name = String::from_utf8(name_bytes)
+            .map_err(|e| ProtocolError::InvalidUtf8(e.utf8_error()))?;
+        Ok((token, pubkey, listen_port, name))
+    })
+    .await
+    .map_err(|_| ProtocolError::HandshakeTimeout)??;
+
+    let (token, pubkey, listen_port, name) = parsed;
+    let mut diff = 0u8;
+    for (a, b) in token.iter().zip(expected_token.iter()) {
+        diff |= a ^ b;
+    }
+
+    if diff != 0 || VerifyingKey::from_bytes(&pubkey).is_err() {
+        let _ = stream.write_all(b"LBP1\x00").await;
+        let _ = stream.flush().await;
+        return Err(if diff != 0 {
+            ProtocolError::InvalidField("invalid pairing token".to_owned())
+        } else {
+            CryptoError::InvalidPublicKey.into()
+        });
+    }
+
+    stream.write_all(b"LBP1\x01").await?;
+    stream.flush().await?;
+
+    let clean_name = name.trim();
+    let final_name = if clean_name.is_empty() {
+        format!("iPhone-{}", &fingerprint_hex(&pubkey)[..6])
+    } else {
+        clean_name.to_owned()
+    };
+
+    Ok(PairingRequest {
+        token,
+        pubkey,
+        listen_port,
+        name: final_name,
+    })
+}
+
+/// Sends a 1-step QR pairing request (`"LBP1"`) over `stream` and awaits the 5-byte ack.
+pub async fn send_pairing_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    token: &[u8; 16],
+    identity: &IdentityKeyPair,
+    listen_port: u16,
+    device_name: &str,
+) -> Result<(), ProtocolError> {
+    let mut name_bytes = device_name.as_bytes();
+    if name_bytes.len() > 128 {
+        let mut end = 128;
+        while !device_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name_bytes = &name_bytes[..end];
+    }
+    let mut buf = Vec::with_capacity(4 + 16 + 32 + 2 + 2 + name_bytes.len());
+    buf.extend_from_slice(&PAIRING_MAGIC);
+    buf.extend_from_slice(token);
+    buf.extend_from_slice(&identity.public_key_bytes());
+    buf.extend_from_slice(&listen_port.to_be_bytes());
+    buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+
+    stream.write_all(&buf).await?;
+    stream.flush().await?;
+
+    let mut ack = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(10), read_exact_or_eof(stream, &mut ack))
+        .await
+        .map_err(|_| ProtocolError::HandshakeTimeout)??;
+    if &ack[..4] != b"LBP1" {
+        return Err(ProtocolError::InvalidField("invalid pairing ack magic".to_owned()));
+    }
+    if ack[4] != 1 {
+        return Err(ProtocolError::InvalidField("pairing token rejected by PC".to_owned()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -677,3 +677,86 @@ async fn test_corrupted_chunk_rejected_and_resumed() {
     assert_eq!(recv_report.chunks_transferred, 2);
     assert_eq!(std::fs::read(out_dir.join("corrupt.bin")).unwrap(), data);
 }
+
+#[tokio::test]
+async fn test_one_step_qr_pairing_and_prefix_demux() {
+    use tokio::io::AsyncReadExt;
+
+    let pc_id = IdentityKeyPair::generate();
+    let phone_id = IdentityKeyPair::generate();
+    let token = [0xABu8; 16];
+    let bad_token = [0xCDu8; 16];
+
+    let uri = pc_rust::config::build_pairing_uri_with_token(
+        &pc_id,
+        "Win11-PC",
+        Some("127.0.0.1"),
+        Some(7878),
+        Some(&token),
+    );
+    let parsed = pc_rust::config::parse_pairing_info(&uri).unwrap();
+    assert_eq!(parsed.pubkey, pc_id.public_key_bytes());
+    assert_eq!(parsed.token, Some(token));
+
+    let trusted_live = std::sync::Arc::new(std::sync::RwLock::new(TrustedPeers::new()));
+    let (listener, addr) = bind_loopback().await;
+    let trusted_srv = std::sync::Arc::clone(&trusted_live);
+    let pc_srv = IdentityKeyPair::from_seed(*pc_id.seed_bytes());
+
+    let server = tokio::spawn(async move {
+        let mut received_text = None;
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut prefix = [0u8; 4];
+            sock.read_exact(&mut prefix).await.unwrap();
+            if prefix == pc_rust::protocol::PAIRING_MAGIC {
+                if let Ok(req) = pc_rust::protocol::handle_pairing_request(&mut sock, &token).await {
+                    let mut guard = trusted_srv.write().unwrap();
+                    guard.insert(req.pubkey);
+                }
+            } else {
+                let snapshot = trusted_srv.read().unwrap().clone();
+                let mut stream = SecureStream::accept_responder_with_prefix(
+                    sock,
+                    prefix,
+                    &pc_srv,
+                    &snapshot,
+                )
+                .await
+                .unwrap();
+                if let Some(Message::Text(txt)) = stream.recv_message().await.unwrap() {
+                    received_text = Some(txt);
+                }
+            }
+        }
+        received_text
+    });
+
+    // 1. Wrong token is rejected
+    let mut bad_sock = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        pc_rust::protocol::send_pairing_request(&mut bad_sock, &bad_token, &phone_id, 50001, "iPhone")
+            .await
+            .is_err()
+    );
+
+    // 2. Valid token pairs phone key automatically
+    let mut ok_sock = TcpStream::connect(addr).await.unwrap();
+    pc_rust::protocol::send_pairing_request(&mut ok_sock, &token, &phone_id, 50001, "iPhone 15")
+        .await
+        .unwrap();
+
+    // 3. Subsequent encrypted LBR1 session succeeds immediately without manual key copy
+    let mut phone_trust = TrustedPeers::new();
+    phone_trust.insert(pc_id.public_key_bytes());
+    let lbr_sock = TcpStream::connect(addr).await.unwrap();
+    let mut c = SecureStream::connect_initiator(lbr_sock, &phone_id, &phone_trust)
+        .await
+        .unwrap();
+    c.send_message(&Message::Text("1-step paired!".to_owned()))
+        .await
+        .unwrap();
+    c.shutdown().await.unwrap();
+
+    assert_eq!(server.await.unwrap().as_deref(), Some("1-step paired!"));
+}

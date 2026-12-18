@@ -39,8 +39,10 @@ public final class AppState: ObservableObject {
     @Published public var clearTextAfterSend: Bool = true
 
     @Published public var isBusy: Bool = false
+    @Published public var isPairing: Bool = false
     @Published public var progressFraction: Double?
     @Published public var progressDetail: String?
+    @Published public var statusDetail: String?
     @Published public var statusBanner: (ok: Bool, text: String)?
     @Published public var lastPingRTT: String?
 
@@ -76,7 +78,39 @@ public final class AppState: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        bonjourBrowser.$peers
+            .receive(on: RunLoop.main)
+            .sink { [weak self] peers in
+                self?.autoSelectMatchingBonjourPeer(peers)
+            }
+            .store(in: &cancellables)
         bonjourBrowser.start(excludeFingerprint: loadedId.fingerprintHex)
+
+        if !loadedPeers.isEmpty {
+            startListener()
+        }
+    }
+
+    private func autoSelectMatchingBonjourPeer(_ peers: [DiscoveredBonjourPeer]) {
+        guard !peers.isEmpty else { return }
+        if let current = selectedBonjourPeer, peers.contains(current) {
+            return
+        }
+        let trustedFPs = Set(trustedDevices.map { $0.fingerprintHex })
+        if let matched = peers.first(where: { trustedFPs.contains($0.fingerprint) }) {
+            selectedBonjourPeer = matched
+            appendLog("Найден в Wi-Fi: \(matched.name)")
+        }
+    }
+
+    public var primaryDeviceName: String? {
+        if let peer = selectedBonjourPeer {
+            return peer.name
+        }
+        if let dev = trustedDevices.first(where: { $0.lastHost == targetHost }) {
+            return dev.name
+        }
+        return trustedDevices.first?.name
     }
 
     public var trustedPublicKeySet: Set<Data> {
@@ -144,44 +178,118 @@ public final class AppState: ObservableObject {
         appendLog("Перезапущен поиск Bonjour (_drop._tcp)")
     }
 
+    public func pairFromQR(_ scanned: String) {
+        do {
+            let payload = try PairingPayload.parse(scanned)
+            let resolvedName = registerTrustedPayload(payload, customName: nil)
+
+            if !isListenerActive {
+                startListener()
+            }
+
+            guard let tokenHex = payload.tokenHex,
+                  let tokenData = Data(hexString: tokenHex),
+                  tokenData.count == 16,
+                  let host = payload.host, !host.isEmpty,
+                  let port = payload.port, port > 0
+            else {
+                showBanner(ok: true, text: "ПК «\(resolvedName)» добавлен")
+                return
+            }
+
+            isPairing = true
+            statusDetail = "Подключаем к \(resolvedName)…"
+            showBanner(ok: true, text: "Подключаем к \(resolvedName)…")
+            let id = identity
+            let devName = deviceName
+
+            Task {
+                // Brief wait so NWListener populates its ephemeral port when just started
+                if await MainActor.run(body: { self.listenerPort == 0 }) {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                let localPort = await MainActor.run { self.listenerPort }
+                do {
+                    try await SecureConnection.sendOneStepPairing(
+                        host: host,
+                        port: port,
+                        token: tokenData,
+                        identity: id,
+                        deviceName: devName,
+                        listenPort: localPort
+                    )
+                    await MainActor.run {
+                        self.isPairing = false
+                        self.statusDetail = nil
+                        self.showBanner(ok: true, text: "Подключено к \(resolvedName)! Можно отправлять файлы")
+                        self.appendLog("Двустороннее QR-сопряжение с \(resolvedName) завершено")
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.isPairing = false
+                        self.statusDetail = nil
+                        self.showBanner(
+                            ok: false,
+                            text: "Ключ ПК сохранён, но нет связи с \(host):\(port). Проверьте Wi-Fi и Брандмауэр Windows."
+                        )
+                        self.appendLog("QR-автоподключение не удалось: \(error.localizedDescription)")
+                    }
+                }
+            }
+        } catch {
+            showBanner(ok: false, text: error.localizedDescription)
+            appendLog("Ошибка QR-кода: \(error.localizedDescription)")
+        }
+    }
+
+    @discardableResult
+    private func registerTrustedPayload(_ payload: PairingPayload, customName: String?) -> String {
+        let hexKey = payload.pubkey.hexString
+        let fp = IdentityKeyPair.fingerprintHex(of: payload.pubkey)
+        let resolvedName: String
+        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            resolvedName = custom
+        } else if let n = payload.name, !n.isEmpty {
+            resolvedName = n
+        } else {
+            resolvedName = "PC-\(fp.prefix(6))"
+        }
+
+        if let idx = trustedDevices.firstIndex(where: { $0.pubkeyHex == hexKey }) {
+            trustedDevices[idx].name = resolvedName
+            if let h = payload.host { trustedDevices[idx].lastHost = h }
+            if let p = payload.port { trustedDevices[idx].lastPort = p }
+        } else {
+            trustedDevices.append(
+                TrustedDevice(
+                    name: resolvedName,
+                    pubkeyHex: hexKey,
+                    lastHost: payload.host,
+                    lastPort: payload.port
+                )
+            )
+        }
+
+        if let h = payload.host, !h.isEmpty {
+            targetHost = h
+            selectedBonjourPeer = nil
+        }
+        if let p = payload.port, p > 0 {
+            targetPortText = "\(p)"
+        }
+
+        KeychainStore.saveTrustedDevices(trustedDevices)
+        return resolvedName
+    }
+
     public func addPairedInput(_ input: String, customName: String? = nil) {
         do {
             let payload = try PairingPayload.parse(input)
-            let hexKey = payload.pubkey.hexString
+            let resolvedName = registerTrustedPayload(payload, customName: customName)
+            if !isListenerActive {
+                startListener()
+            }
             let fp = IdentityKeyPair.fingerprintHex(of: payload.pubkey)
-            let resolvedName: String
-            if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-                resolvedName = custom
-            } else if let n = payload.name, !n.isEmpty {
-                resolvedName = n
-            } else {
-                resolvedName = "PC-\(fp.prefix(6))"
-            }
-
-            if let idx = trustedDevices.firstIndex(where: { $0.pubkeyHex == hexKey }) {
-                trustedDevices[idx].name = resolvedName
-                if let h = payload.host { trustedDevices[idx].lastHost = h }
-                if let p = payload.port { trustedDevices[idx].lastPort = p }
-            } else {
-                trustedDevices.append(
-                    TrustedDevice(
-                        name: resolvedName,
-                        pubkeyHex: hexKey,
-                        lastHost: payload.host,
-                        lastPort: payload.port
-                    )
-                )
-            }
-
-            if let h = payload.host, !h.isEmpty {
-                targetHost = h
-                selectedBonjourPeer = nil
-            }
-            if let p = payload.port, p > 0 {
-                targetPortText = "\(p)"
-            }
-
-            KeychainStore.saveTrustedDevices(trustedDevices)
             let msg = "Добавлен: \(resolvedName) (\(fp))"
             showBanner(ok: true, text: msg)
             appendLog(msg)
@@ -424,7 +532,8 @@ public final class AppState: ObservableObject {
 
         isBusy = true
         progressFraction = 0
-        progressDetail = url.lastPathComponent
+        progressDetail = "Подключение к ПК… (\(url.lastPathComponent))"
+        statusDetail = "Подключение к ПК…"
         dismissBanner()
         if keepScreenAwake {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -441,6 +550,7 @@ public final class AppState: ObservableObject {
                     self.isBusy = false
                     self.progressFraction = nil
                     self.progressDetail = nil
+                    self.statusDetail = nil
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
@@ -451,6 +561,10 @@ public final class AppState: ObservableObject {
                     trustedPublicKeys: trusted
                 )
                 defer { conn.close() }
+                await MainActor.run {
+                    self.statusDetail = "Отправка \(url.lastPathComponent)…"
+                    self.progressDetail = "\(url.lastPathComponent): подготовка…"
+                }
                 let summary = try await FileTransfer.sendFile(
                     connection: conn,
                     fileURL: url,
@@ -471,11 +585,20 @@ public final class AppState: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    self.showBanner(ok: false, text: error.localizedDescription)
+                    self.showBanner(ok: false, text: Self.friendlyErrorText(error))
                     self.appendLog("Ошибка отправки файла: \(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    private static func friendlyErrorText(_ error: Error) -> String {
+        let desc = error.localizedDescription
+        let lower = desc.lowercased()
+        if lower.contains("eof") || lower.contains("reset") {
+            return "ПК разорвал соединение — возможно, на ПК не добавлен ключ iPhone. Отсканируйте QR на ПК заново."
+        }
+        return desc
     }
 
     public static func formatBytes(_ bytes: UInt64) -> String {

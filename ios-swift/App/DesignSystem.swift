@@ -639,37 +639,33 @@ public struct SiroccoToastView: View {
 // MARK: - Floating Navigation Dock
 
 public enum SiroccoTabItem: String, CaseIterable, Identifiable {
-    case transfer
-    case receive
+    case send
+    case inbox
     case devices
-    case security
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .transfer: return "Передача"
-        case .receive: return "Приём"
+        case .send: return "Отправить"
+        case .inbox: return "Входящие"
         case .devices: return "Устройства"
-        case .security: return "Ключи"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .transfer: return "Отправка файлов и буфера на ПК"
-        case .receive: return "Входящие файлы и сообщения"
-        case .devices: return "QR-сопряжение и поиск в Wi-Fi"
-        case .security: return "Идентичность Ed25519 и журнал"
+        case .send: return "Файлы, фото, видео и текст на ПК"
+        case .inbox: return "Полученные файлы и сообщения"
+        case .devices: return "QR-подключение и настройки"
         }
     }
 
     public var symbol: String {
         switch self {
-        case .transfer: return "arrow.up.arrow.down"
-        case .receive: return "dot.radiowaves.left.and.right"
-        case .devices: return "laptopcomputer.and.iphone"
-        case .security: return "lock.shield"
+        case .send: return "paperplane.fill"
+        case .inbox: return "tray.and.arrow.down.fill"
+        case .devices: return "qrcode"
         }
     }
 }
@@ -677,6 +673,7 @@ public enum SiroccoTabItem: String, CaseIterable, Identifiable {
 public struct SiroccoFloatingTabBar: View {
     @Binding public var selection: SiroccoTabItem
     public var isListenerActive: Bool
+    public var inboxCount: Int
     public var nearbyPeersCount: Int
 
     @Namespace private var highlightNamespace
@@ -684,10 +681,12 @@ public struct SiroccoFloatingTabBar: View {
     public init(
         selection: Binding<SiroccoTabItem>,
         isListenerActive: Bool,
-        nearbyPeersCount: Int
+        inboxCount: Int = 0,
+        nearbyPeersCount: Int = 0
     ) {
         self._selection = selection
         self.isListenerActive = isListenerActive
+        self.inboxCount = inboxCount
         self.nearbyPeersCount = nearbyPeersCount
     }
 
@@ -715,9 +714,19 @@ public struct SiroccoFloatingTabBar: View {
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(isSelected ? SiroccoPalette.textOnGold : SiroccoPalette.textSecondary)
                             }
-                            .frame(width: 44, height: 32)
+                            .frame(width: 48, height: 32)
 
-                            if tab == .receive && isListenerActive {
+                            if tab == .inbox && inboxCount > 0 {
+                                Text("\(min(inboxCount, 99))")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(SiroccoPalette.textOnGold)
+                                    .padding(.horizontal, 4)
+                                    .frame(minWidth: 15, height: 15)
+                                    .background(SiroccoPalette.goldBright)
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
+                                    .offset(x: 4, y: -3)
+                            } else if tab == .inbox && isListenerActive {
                                 Circle()
                                     .fill(SiroccoPalette.success)
                                     .overlay(Circle().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
@@ -736,7 +745,7 @@ public struct SiroccoFloatingTabBar: View {
                         }
 
                         Text(tab.title)
-                            .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? SiroccoPalette.gold : SiroccoPalette.textSecondary)
                     }
                     .frame(maxWidth: .infinity)
@@ -746,7 +755,7 @@ public struct SiroccoFloatingTabBar: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(SiroccoPalette.bgChrome.opacity(0.96))
         .overlay(barShape.stroke(SiroccoPalette.borderSubtle, lineWidth: 1))

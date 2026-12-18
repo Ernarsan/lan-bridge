@@ -315,12 +315,20 @@ public struct PairingPayload: Equatable {
     public let name: String?
     public let host: String?
     public let port: UInt16?
+    public let tokenHex: String?
 
-    public init(pubkey: Data, name: String? = nil, host: String? = nil, port: UInt16? = nil) {
+    public init(
+        pubkey: Data,
+        name: String? = nil,
+        host: String? = nil,
+        port: UInt16? = nil,
+        tokenHex: String? = nil
+    ) {
         self.pubkey = pubkey
         self.name = name
         self.host = host
         self.port = port
+        self.tokenHex = tokenHex
     }
 
     public static func buildURI(
@@ -356,6 +364,7 @@ public struct PairingPayload: Equatable {
             var name: String?
             var host: String?
             var port: UInt16?
+            var tokenHex: String?
 
             for item in queryItems {
                 switch item.name {
@@ -375,6 +384,12 @@ public struct PairingPayload: Equatable {
                     {
                         port = p
                     }
+                case "token":
+                    if let v = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       let tokData = Data(hexString: v), tokData.count == 16
+                    {
+                        tokenHex = tokData.hexString
+                    }
                 default:
                     break
                 }
@@ -384,7 +399,7 @@ public struct PairingPayload: Equatable {
                 throw CryptoFailure.invalidKeyFormat("в URI отсутствует pk")
             }
             let pk = try decodePubkeyAny(pkStr)
-            return PairingPayload(pubkey: pk, name: name, host: host, port: port)
+            return PairingPayload(pubkey: pk, name: name, host: host, port: port, tokenHex: tokenHex)
         }
 
         let pk = try decodePubkeyAny(trimmed)
@@ -545,7 +560,7 @@ public final class SecureConnection {
         endpoint: NWEndpoint,
         identity: IdentityKeyPair,
         trustedPublicKeys: Set<Data>,
-        timeoutSeconds: Double = 15.0
+        timeoutSeconds: Double = 8.0
     ) async throws -> SecureConnection {
         let queue = DispatchQueue(label: "com.lanbridge.conn.initiator.\(UUID().uuidString)")
         let conn = NWConnection(to: endpoint, using: tcpParameters())
@@ -556,6 +571,57 @@ public final class SecureConnection {
             let serverHello = try await receiveExact(conn, count: LANBridgeCrypto.helloLength)
             let keys = try hs.finish(serverHello: serverHello, trustedPublicKeys: trustedPublicKeys)
             return SecureConnection(connection: conn, queue: queue, keys: keys)
+        }
+    }
+
+    public static func sendOneStepPairing(
+        host: String,
+        port: UInt16,
+        token: Data,
+        identity: IdentityKeyPair,
+        deviceName: String,
+        listenPort: UInt16,
+        timeoutSeconds: Double = 8.0
+    ) async throws {
+        guard token.count == 16 else {
+            throw ProtocolFailure.invalidField("pairing token must be 16 bytes")
+        }
+        guard let nwPort = NWEndpoint.Port(rawValue: port), port > 0 else {
+            throw ProtocolFailure.networkError("Некорректный порт ПК")
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let queue = DispatchQueue(label: "com.lanbridge.pair.\(UUID().uuidString)")
+        let conn = NWConnection(to: endpoint, using: tcpParameters())
+        try await withTimeout(seconds: timeoutSeconds, onTimeout: { conn.cancel() }) {
+            try await waitReady(conn, queue: queue)
+            defer { conn.cancel() }
+
+            let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var truncatedName = ""
+            for ch in cleanName {
+                let candidate = truncatedName + String(ch)
+                if candidate.utf8.count > 128 { break }
+                truncatedName = candidate
+            }
+            let nameData = Data(truncatedName.utf8)
+
+            var packet = Data("LBP1".utf8)
+            packet.reserveCapacity(4 + 16 + 32 + 2 + 2 + nameData.count)
+            packet.append(token)
+            packet.append(identity.publicKeyBytes)
+            packet.appendUInt16BE(listenPort)
+            packet.appendUInt16BE(UInt16(nameData.count))
+            packet.append(nameData)
+
+            try await sendRaw(conn, data: packet)
+            let ack = try await receiveExact(conn, count: 5)
+            guard ack.subdataZeroBased(offset: 0, count: 4) == Data("LBP1".utf8) else {
+                throw ProtocolFailure.invalidField("Некорректный ответ ПК при сопряжении")
+            }
+            let status = ack[ack.startIndex + 4]
+            guard status == 1 else {
+                throw ProtocolFailure.networkError("QR-код устарел — обновите QR на ПК и отсканируйте снова")
+            }
         }
     }
 
@@ -618,6 +684,15 @@ public final class SecureConnection {
                 switch state {
                 case .ready:
                     once.resume(returning: ())
+                case .waiting(let err):
+                    if case .posix(let code) = err,
+                       code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH
+                    {
+                        conn.cancel()
+                        once.resume(throwing: ProtocolFailure.networkError(
+                            "ПК недоступен или закрыт брандмауэром — откройте LAN Bridge на Windows и разрешите доступ в Wi-Fi"
+                        ))
+                    }
                 case .failed(let err):
                     once.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))
                 case .cancelled:
@@ -644,35 +719,59 @@ public final class SecureConnection {
 
     private static func receiveExact(_ conn: NWConnection, count: Int) async throws -> Data {
         guard count > 0 else { return Data() }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            conn.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, isComplete, err in
-                if let err {
-                    cont.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))
-                } else if let data, data.count == count {
-                    cont.resume(returning: data)
-                } else if isComplete {
-                    cont.resume(throwing: ProtocolFailure.unexpectedEOF)
-                } else {
-                    cont.resume(throwing: ProtocolFailure.unexpectedEOF)
+        var buffer = Data()
+        buffer.reserveCapacity(count)
+        while buffer.count < count {
+            let remaining = count - buffer.count
+            let chunk: Data = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, _, err in
+                    if let err {
+                        cont.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))
+                    } else if let data, !data.isEmpty {
+                        cont.resume(returning: data)
+                    } else {
+                        cont.resume(throwing: ProtocolFailure.unexpectedEOF)
+                    }
                 }
             }
+            buffer.append(chunk)
         }
+        return buffer
     }
 
     private static func receiveHeaderOrEOF(_ conn: NWConnection) async throws -> Data? {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-            conn.receive(minimumIncompleteLength: 4, maximumLength: 4) { data, _, isComplete, err in
-                if let err {
-                    cont.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))
-                } else if let data, data.count == 4 {
-                    cont.resume(returning: data)
-                } else if isComplete && (data == nil || data?.isEmpty == true) {
-                    cont.resume(returning: nil)
-                } else {
-                    cont.resume(throwing: ProtocolFailure.unexpectedEOF)
+        var buffer = Data()
+        buffer.reserveCapacity(4)
+        while buffer.count < 4 {
+            let remaining = 4 - buffer.count
+            enum Step {
+                case data(Data)
+                case eof
+            }
+            let step: Step = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Step, Error>) in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, isComplete, err in
+                    if let err {
+                        cont.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))
+                    } else if let data, !data.isEmpty {
+                        cont.resume(returning: .data(data))
+                    } else if isComplete {
+                        cont.resume(returning: .eof)
+                    } else {
+                        cont.resume(throwing: ProtocolFailure.unexpectedEOF)
+                    }
                 }
             }
+            switch step {
+            case .data(let chunk):
+                buffer.append(chunk)
+            case .eof:
+                if buffer.isEmpty {
+                    return nil
+                }
+                throw ProtocolFailure.unexpectedEOF
+            }
         }
+        return buffer
     }
 
     private static func withTimeout<T>(

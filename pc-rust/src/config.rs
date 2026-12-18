@@ -22,6 +22,7 @@ pub struct PairingInfo {
     pub pubkey: [u8; 32],
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub token: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +141,17 @@ pub fn build_pairing_uri_with_endpoint(
     host: Option<&str>,
     port: Option<u16>,
 ) -> String {
+    build_pairing_uri_with_token(identity, device_name, host, port, None)
+}
+
+/// Builds a TOFU pairing URI with optional LAN IP, TCP port, and 1-step pairing token.
+pub fn build_pairing_uri_with_token(
+    identity: &IdentityKeyPair,
+    device_name: &str,
+    host: Option<&str>,
+    port: Option<u16>,
+    token: Option<&[u8; 16]>,
+) -> String {
     let pk_b64 = BASE64.encode(identity.public_key_bytes());
     let encoded_pk = percent_encode(&pk_b64);
     let encoded_name = percent_encode(device_name);
@@ -150,6 +162,10 @@ pub fn build_pairing_uri_with_endpoint(
     }
     if let Some(p) = port.filter(|&p| p > 0) {
         uri.push_str(&format!("&port={p}"));
+    }
+    if let Some(tok) = token {
+        uri.push_str("&token=");
+        uri.push_str(&hex::encode(tok));
     }
     uri
 }
@@ -171,6 +187,7 @@ pub fn parse_pairing_info(input: &str) -> Result<PairingInfo, String> {
         let mut name_raw: Option<String> = None;
         let mut host_raw: Option<String> = None;
         let mut port_raw: Option<u16> = None;
+        let mut token_raw: Option<[u8; 16]> = None;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
@@ -195,6 +212,19 @@ pub fn parse_pairing_info(input: &str) -> Result<PairingInfo, String> {
                             }
                         }
                     }
+                    "token" => {
+                        let decoded = percent_decode(v)?;
+                        let t = decoded.trim();
+                        if t.len() == 32 {
+                            if let Ok(bytes) = hex::decode(t) {
+                                if bytes.len() == 16 {
+                                    let mut arr = [0u8; 16];
+                                    arr.copy_from_slice(&bytes);
+                                    token_raw = Some(arr);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -206,6 +236,7 @@ pub fn parse_pairing_info(input: &str) -> Result<PairingInfo, String> {
             pubkey: pk,
             host: host_raw,
             port: port_raw,
+            token: token_raw,
         });
     }
 
@@ -229,6 +260,7 @@ pub fn parse_pairing_info(input: &str) -> Result<PairingInfo, String> {
         pubkey: pk,
         host: None,
         port: None,
+        token: None,
     })
 }
 

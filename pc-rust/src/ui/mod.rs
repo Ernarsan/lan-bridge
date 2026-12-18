@@ -4,53 +4,51 @@ pub mod widgets;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
+use rand::RngCore;
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    app_data_dir, build_pairing_uri_with_endpoint, load_config, load_or_create_identity,
+    app_data_dir, build_pairing_uri_with_token, load_config, load_or_create_identity,
     parse_pairing_info, save_config, to_trusted_peers, AppConfig, TrustedPeerEntry,
 };
 use crate::crypto::{fingerprint_hex, IdentityKeyPair, TrustedPeers};
 use crate::discovery::{detect_local_ipv4, MdnsAdvertiser, MdnsBrowser, MDNS_SERVICE_TYPE};
-use crate::protocol::{Message, SecureStream};
+use crate::protocol::{
+    handle_pairing_request, Message, SecureStream, PAIRING_MAGIC,
+};
 use crate::transfer::{self, FileOfferData, SendOptions};
 
 use theme::{
     apply_theme, install_fonts, semibold_family, ACCENT_GOLD, BG_CARD, BG_INPUT, BG_RAIL,
     BG_WINDOW, BORDER_INPUT, BORDER_SUBTLE, DANGER, SUCCESS, TEXT_ON_GOLD, TEXT_PRIMARY,
-    TEXT_SECONDARY, TEXT_VALUE, TRACK_OFF,
+    TEXT_SECONDARY, TRACK_OFF,
 };
 use widgets::{
-    badge_pill, gold_slider, paint_brand_logo, paint_nav_icon, paint_qr_code, rail_button,
-    search_box, section_card, sirocco_button, sirocco_checkbox, NavIcon,
+    badge_pill, gold_slider, paint_brand_logo, paint_qr_code, rail_button, search_box,
+    section_card, sirocco_button, sirocco_checkbox, NavIcon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Transfer,
-    Listener,
+    Home,
     Devices,
-    Security,
-    Logs,
+    Settings,
 }
 
 impl Tab {
     fn subtitle(self) -> &'static str {
         match self {
-            Tab::Transfer => "Передача файлов и текста",
-            Tab::Listener => "Приём входящих подключений",
-            Tab::Devices => "Доверенные устройства (TOFU)",
-            Tab::Security => "Ключи Ed25519 и параметры протокола",
-            Tab::Logs => "Журнал событий и сессий",
+            Tab::Home => "Отправка и приём файлов с iPhone",
+            Tab::Devices => "Подключение по QR-коду и устройства",
+            Tab::Settings => "Папка сохранения, сеть и журнал",
         }
     }
 }
@@ -82,6 +80,12 @@ enum UiEvent {
     ListenerStarted(String),
     ListenerFailed(String),
     ListenerStopped,
+    PeerPaired {
+        name: String,
+        pubkey_hex: String,
+        peer_ip: String,
+        listen_port: u16,
+    },
     RecvProgress(String, u64, u64),
     TextReceived(ReceivedText),
     FileReceived(ReceivedFile),
@@ -121,20 +125,26 @@ struct LanBridgeApp {
     config: AppConfig,
     identity: IdentityKeyPair,
 
+    trusted_live: Arc<RwLock<TrustedPeers>>,
+    pairing_token: Arc<Mutex<[u8; 16]>>,
+
     active_tab: Tab,
     search_query: String,
 
     tx_ev: mpsc::Sender<UiEvent>,
     rx_ev: mpsc::Receiver<UiEvent>,
 
+    listener_started_once: bool,
     listener_running: bool,
     listener_bound_addr: Option<String>,
+    listener_error: Option<String>,
     listener_shutdown: Option<oneshot::Sender<()>>,
     listener_flags: ListenerFlags,
 
     local_ipv4: String,
     mdns_advertiser: Option<MdnsAdvertiser>,
     mdns_browser: Option<MdnsBrowser>,
+    manual_target_override: bool,
 
     selected_file: Option<PathBuf>,
     selected_file_size: u64,
@@ -148,12 +158,19 @@ struct LanBridgeApp {
     received_texts: Vec<ReceivedText>,
     received_files: Vec<ReceivedFile>,
 
+    show_manual_pair: bool,
     new_peer_name: String,
     new_peer_key: String,
     device_feedback: Option<(bool, String)>,
     security_feedback: Option<(bool, String)>,
 
     logs: Vec<String>,
+}
+
+fn generate_pairing_token() -> [u8; 16] {
+    let mut tok = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut tok);
+    tok
 }
 
 impl LanBridgeApp {
@@ -174,6 +191,9 @@ impl LanBridgeApp {
             Err(_) => IdentityKeyPair::generate(),
         };
 
+        let trusted_live = Arc::new(RwLock::new(to_trusted_peers(&config.trusted_peers)));
+        let pairing_token = Arc::new(Mutex::new(generate_pairing_token()));
+
         let (tx_ev, rx_ev) = mpsc::channel();
         let fp = identity.fingerprint_hex();
 
@@ -186,13 +206,13 @@ impl LanBridgeApp {
 
         let local_ipv4 = detect_local_ipv4().to_string();
         let mut initial_logs = vec![format!(
-            "[{}] Инициализирован профиль (fp={fp}, ip={local_ipv4})",
+            "[{}] Готов к работе (fp={fp}, ip={local_ipv4})",
             now_hms()
         )];
         let mdns_browser = match MdnsBrowser::start(Some(fp)) {
             Ok(b) => {
                 initial_logs.push(format!(
-                    "[{}] Запущен автопоиск mDNS ({MDNS_SERVICE_TYPE})",
+                    "[{}] Автопоиск Wi-Fi активен ({MDNS_SERVICE_TYPE})",
                     now_hms()
                 ));
                 Some(b)
@@ -211,17 +231,22 @@ impl LanBridgeApp {
             data_dir,
             config,
             identity,
-            active_tab: Tab::Transfer,
+            trusted_live,
+            pairing_token,
+            active_tab: Tab::Home,
             search_query: String::new(),
             tx_ev,
             rx_ev,
+            listener_started_once: false,
             listener_running: false,
             listener_bound_addr: None,
+            listener_error: None,
             listener_shutdown: None,
             listener_flags,
             local_ipv4,
             mdns_advertiser: None,
             mdns_browser,
+            manual_target_override: false,
             selected_file: None,
             selected_file_size: 0,
             text_draft: String::new(),
@@ -232,6 +257,7 @@ impl LanBridgeApp {
             recv_progress: None,
             received_texts: Vec::new(),
             received_files: Vec::new(),
+            show_manual_pair: false,
             new_peer_name: String::new(),
             new_peer_key: String::new(),
             device_feedback: None,
@@ -242,14 +268,20 @@ impl LanBridgeApp {
 
     fn push_log(&mut self, msg: String) {
         self.logs.push(format!("[{}] {msg}", now_hms()));
-        if self.logs.len() > 500 {
-            let drain = self.logs.len() - 500;
+        if self.logs.len() > 400 {
+            let drain = self.logs.len() - 400;
             self.logs.drain(..drain);
         }
     }
 
     fn persist_config(&self) {
         let _ = save_config(&self.data_dir, &self.config);
+    }
+
+    fn sync_trusted_live(&self) {
+        if let Ok(mut guard) = self.trusted_live.write() {
+            *guard = to_trusted_peers(&self.config.trusted_peers);
+        }
     }
 
     fn sync_flags(&self) {
@@ -267,6 +299,77 @@ impl LanBridgeApp {
             .store(self.config.open_folder_on_done, Ordering::Relaxed);
     }
 
+    fn current_pairing_token(&self) -> [u8; 16] {
+        self.pairing_token
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| [0u8; 16])
+    }
+
+    fn rotate_pairing_token(&mut self) {
+        if let Ok(mut g) = self.pairing_token.lock() {
+            *g = generate_pairing_token();
+        }
+        self.device_feedback = Some((true, "QR-код обновлён".to_owned()));
+    }
+
+    fn current_qr_uri(&self) -> String {
+        let pairing_port = self
+            .listener_bound_addr
+            .as_deref()
+            .map(parse_port_from_addr)
+            .unwrap_or_else(|| parse_port_from_addr(&self.config.bind_addr));
+        let tok = self.current_pairing_token();
+        build_pairing_uri_with_token(
+            &self.identity,
+            &self.config.device_name,
+            Some(&self.local_ipv4),
+            Some(pairing_port),
+            Some(&tok),
+        )
+    }
+
+    fn auto_sync_mdns_target(&mut self) {
+        if self.manual_target_override || self.config.trusted_peers.is_empty() {
+            return;
+        }
+        let Some(ref browser) = self.mdns_browser else {
+            return;
+        };
+        let peers = browser.peers();
+        if peers.is_empty() {
+            return;
+        }
+        let selected_fp = self
+            .config
+            .trusted_peers
+            .get(self.config.selected_peer_index)
+            .and_then(|e| crate::crypto::parse_public_key_hex(&e.pubkey_hex).ok())
+            .map(|k| fingerprint_hex(&k));
+
+        let matched = peers.iter().find(|p| {
+            if let Some(ref fp) = selected_fp {
+                &p.fingerprint == fp
+            } else {
+                self.config.trusted_peers.iter().any(|e| {
+                    crate::crypto::parse_public_key_hex(&e.pubkey_hex)
+                        .map(|k| fingerprint_hex(&k) == p.fingerprint)
+                        .unwrap_or(false)
+                })
+            }
+        });
+
+        if let Some(peer) = matched {
+            if let Some(ep) = peer.best_endpoint() {
+                if self.config.target_addr != ep {
+                    self.config.target_addr = ep.clone();
+                    self.persist_config();
+                    self.push_log(format!("Адрес iPhone обновлён по Wi-Fi: {ep}"));
+                }
+            }
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx_ev.try_recv() {
             match ev {
@@ -278,24 +381,25 @@ impl LanBridgeApp {
                         self.last_ping_rtt = Some((true, txt));
                     }
                     Err(e) => {
-                        self.push_log(format!("Ошибка PING: {e}"));
-                        self.last_ping_rtt = Some((false, e));
+                        let friendly = friendly_network_error(&e);
+                        self.push_log(format!("Ошибка Ping: {e}"));
+                        self.last_ping_rtt = Some((false, friendly));
                     }
                 },
                 UiEvent::TextSent(res) => {
                     self.sending = false;
                     match res {
                         Ok(bytes) => {
-                            self.push_log(format!("Текст отправлен ({bytes} байт)"));
-                            self.send_status =
-                                Some((true, format!("Текст отправлен ({bytes} байт)")));
+                            self.push_log(format!("Текст отправлен ({bytes} Б)"));
+                            self.send_status = Some((true, "Текст отправлен на iPhone".to_owned()));
                             if self.config.clear_text_after_send {
                                 self.text_draft.clear();
                             }
                         }
                         Err(e) => {
+                            let friendly = friendly_network_error(&e);
                             self.push_log(format!("Ошибка отправки текста: {e}"));
-                            self.send_status = Some((false, e));
+                            self.send_status = Some((false, friendly));
                         }
                     }
                 }
@@ -306,17 +410,15 @@ impl LanBridgeApp {
                     self.sending = false;
                     self.send_progress = None;
                     match res {
-                        Ok((name, size, resume_offset, secs, sha)) => {
-                            let sha_short = hex::encode(&sha[..6]);
+                        Ok((name, size, resume_offset, secs, _sha)) => {
                             let msg = if resume_offset > 0 {
                                 format!(
-                                    "Файл {name} докачан с {} ({}, {secs:.2}с, sha={sha_short}…)",
-                                    format_bytes(resume_offset),
+                                    "Докачан {name} ({}, {secs:.1} с)",
                                     format_bytes(size)
                                 )
                             } else {
                                 format!(
-                                    "Файл {name} доставлен ({}, {secs:.2}с, sha={sha_short}…)",
+                                    "Отправлен {name} ({}, {secs:.1} с)",
                                     format_bytes(size)
                                 )
                             };
@@ -324,15 +426,17 @@ impl LanBridgeApp {
                             self.send_status = Some((true, msg));
                         }
                         Err(e) => {
+                            let friendly = friendly_network_error(&e);
                             self.push_log(format!("Ошибка отправки файла: {e}"));
-                            self.send_status = Some((false, e));
+                            self.send_status = Some((false, friendly));
                         }
                     }
                 }
                 UiEvent::ListenerStarted(addr) => {
                     self.listener_running = true;
                     self.listener_bound_addr = Some(addr.clone());
-                    self.push_log(format!("Сервер приёма запущен на {addr}"));
+                    self.listener_error = None;
+                    self.push_log(format!("Приём активен на {addr}"));
                     let port = parse_port_from_addr(&addr);
                     match MdnsAdvertiser::publish(
                         &self.config.device_name,
@@ -342,8 +446,7 @@ impl LanBridgeApp {
                     ) {
                         Ok(adv) => {
                             self.push_log(format!(
-                                "mDNS-анонс активен: {} ({}:{})",
-                                adv.fullname(),
+                                "Wi-Fi Bonjour активен ({}:{})",
                                 adv.advertised_ip(),
                                 adv.advertised_port()
                             ));
@@ -359,7 +462,8 @@ impl LanBridgeApp {
                     self.listener_bound_addr = None;
                     self.listener_shutdown = None;
                     self.mdns_advertiser = None;
-                    self.push_log(format!("Ошибка запуска сервера: {err}"));
+                    self.listener_error = Some(err.clone());
+                    self.push_log(format!("Ошибка сервера приёма: {err}"));
                 }
                 UiEvent::ListenerStopped => {
                     self.listener_running = false;
@@ -367,7 +471,48 @@ impl LanBridgeApp {
                     self.listener_shutdown = None;
                     self.mdns_advertiser = None;
                     self.recv_progress = None;
-                    self.push_log("Сервер приёма остановлен".to_owned());
+                    self.push_log("Приём остановлен".to_owned());
+                }
+                UiEvent::PeerPaired {
+                    name,
+                    pubkey_hex,
+                    peer_ip,
+                    listen_port,
+                } => {
+                    let addr = if listen_port > 0 {
+                        Some(format!("{peer_ip}:{listen_port}"))
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = self
+                        .config
+                        .trusted_peers
+                        .iter()
+                        .position(|p| p.pubkey_hex == pubkey_hex)
+                    {
+                        self.config.trusted_peers[idx].name = name.clone();
+                        if addr.is_some() {
+                            self.config.trusted_peers[idx].last_addr = addr.clone();
+                        }
+                        self.config.selected_peer_index = idx;
+                    } else {
+                        self.config.trusted_peers.push(TrustedPeerEntry {
+                            name: name.clone(),
+                            pubkey_hex,
+                            last_addr: addr.clone(),
+                        });
+                        self.config.selected_peer_index = self.config.trusted_peers.len() - 1;
+                    }
+                    if let Some(ep) = addr {
+                        self.config.target_addr = ep;
+                        self.manual_target_override = false;
+                    }
+                    self.sync_trusted_live();
+                    self.persist_config();
+                    let msg = format!("Подключено устройство: {name}");
+                    self.device_feedback = Some((true, msg.clone()));
+                    self.push_log(msg);
+                    self.active_tab = Tab::Home;
                 }
                 UiEvent::RecvProgress(name, done, total) => {
                     self.recv_progress = Some((name, done, total));
@@ -418,21 +563,16 @@ impl LanBridgeApp {
         if self.listener_running {
             return;
         }
-        let trusted = self.trusted_set();
-        if trusted.is_empty() {
-            self.push_log(
-                "Невозможно запустить приём: список доверенных устройств пуст".to_owned(),
-            );
-            return;
-        }
-
         let (tx_stop, mut rx_stop) = oneshot::channel::<()>();
         self.listener_shutdown = Some(tx_stop);
         self.listener_running = true;
+        self.listener_error = None;
 
         let bind_addr = self.config.bind_addr.clone();
         let out_dir = self.config.out_dir.clone();
         let identity = self.cloned_identity();
+        let trusted_live = Arc::clone(&self.trusted_live);
+        let pairing_token = Arc::clone(&self.pairing_token);
         let tx = self.tx_ev.clone();
         let ctx = ctx.clone();
         let flags = self.listener_flags.clone();
@@ -460,23 +600,83 @@ impl LanBridgeApp {
                     }
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((socket, peer_addr)) => {
+                            Ok((mut socket, peer_addr)) => {
                                 let _ = socket.set_nodelay(flags.tcp_nodelay.load(Ordering::Relaxed));
                                 let _ = tx.send(UiEvent::Log(format!("Подключение от {peer_addr}")));
                                 ctx.request_repaint();
 
-                                let res = handle_gui_connection(
-                                    socket,
-                                    &identity,
-                                    &trusted,
-                                    &out_dir,
-                                    &flags,
-                                    &tx,
-                                    &ctx,
-                                ).await;
-                                if let Err(err) = res {
-                                    let _ = tx.send(UiEvent::Log(format!("[{peer_addr}] {err}")));
-                                    ctx.request_repaint();
+                                let mut prefix = [0u8; 4];
+                                let prefix_res = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    socket.read_exact(&mut prefix),
+                                )
+                                .await;
+
+                                match prefix_res {
+                                    Ok(Ok(_)) => {
+                                        if prefix == PAIRING_MAGIC {
+                                            let expected = pairing_token
+                                                .lock()
+                                                .map(|g| *g)
+                                                .unwrap_or_else(|_| [0u8; 16]);
+                                            match handle_pairing_request(&mut socket, &expected).await {
+                                                Ok(req) => {
+                                                    if let Ok(mut g) = pairing_token.lock() {
+                                                        *g = generate_pairing_token();
+                                                    }
+                                                    if let Ok(mut t) = trusted_live.write() {
+                                                        t.insert(req.pubkey);
+                                                    }
+                                                    let _ = tx.send(UiEvent::PeerPaired {
+                                                        name: req.name,
+                                                        pubkey_hex: hex::encode(req.pubkey),
+                                                        peer_ip: peer_addr.ip().to_string(),
+                                                        listen_port: req.listen_port,
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    let _ = tx.send(UiEvent::Log(format!(
+                                                        "[{peer_addr}] QR-сопряжение отклонено: {err}"
+                                                    )));
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        } else {
+                                            let trusted_snapshot = trusted_live
+                                                .read()
+                                                .map(|g| g.clone())
+                                                .unwrap_or_default();
+                                            let res = handle_gui_connection(
+                                                socket,
+                                                prefix,
+                                                &identity,
+                                                &trusted_snapshot,
+                                                &out_dir,
+                                                &flags,
+                                                &tx,
+                                                &ctx,
+                                            )
+                                            .await;
+                                            if let Err(err) = res {
+                                                let _ = tx.send(UiEvent::Log(format!(
+                                                    "[{peer_addr}] {err}"
+                                                )));
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        let _ = tx.send(UiEvent::Log(format!(
+                                            "[{peer_addr}] разрыв чтения: {err}"
+                                        )));
+                                        ctx.request_repaint();
+                                    }
+                                    Err(_) => {
+                                        let _ = tx.send(UiEvent::Log(format!(
+                                            "[{peer_addr}] таймаут заголовка"
+                                        )));
+                                        ctx.request_repaint();
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -505,7 +705,7 @@ impl LanBridgeApp {
     fn trigger_ping(&mut self, ctx: &egui::Context) {
         let trusted = self.trusted_set();
         if trusted.is_empty() {
-            self.last_ping_rtt = Some((false, "Нет доверенных устройств".to_owned()));
+            self.last_ping_rtt = Some((false, "Сначала подключите iPhone".to_owned()));
             return;
         }
         let addr = self.config.target_addr.clone();
@@ -559,10 +759,7 @@ impl LanBridgeApp {
         }
         let trusted = self.trusted_set();
         if trusted.is_empty() {
-            self.send_status = Some((
-                false,
-                "Добавьте устройство во вкладке «Устройства»".to_owned(),
-            ));
+            self.send_status = Some((false, "Сначала подключите iPhone по QR".to_owned()));
             return;
         }
 
@@ -609,10 +806,7 @@ impl LanBridgeApp {
         };
         let trusted = self.trusted_set();
         if trusted.is_empty() {
-            self.send_status = Some((
-                false,
-                "Добавьте устройство во вкладке «Устройства»".to_owned(),
-            ));
+            self.send_status = Some((false, "Сначала подключите iPhone по QR".to_owned()));
             return;
         }
 
@@ -623,11 +817,6 @@ impl LanBridgeApp {
         let addr = self.config.target_addr.clone();
         let nodelay = self.config.tcp_nodelay;
         let chunk_size = self.config.chunk_size_kb.clamp(64, 4096) * 1024;
-        let abort_after_chunks = if self.config.abort_after_chunks == 0 {
-            None
-        } else {
-            Some(self.config.abort_after_chunks as u64)
-        };
         let identity = self.cloned_identity();
         let tx = self.tx_ev.clone();
         let ctx = ctx.clone();
@@ -644,7 +833,7 @@ impl LanBridgeApp {
                     .map_err(|e| e.to_string())?;
                 let opts = SendOptions {
                     chunk_size,
-                    abort_after_chunks,
+                    abort_after_chunks: None,
                 };
                 let tx_prog = tx.clone();
                 let ctx_prog = ctx.clone();
@@ -675,46 +864,47 @@ impl LanBridgeApp {
             Ok(info) => {
                 let pubkey_hex = hex::encode(info.pubkey);
                 let fp = fingerprint_hex(&info.pubkey);
-                let final_name = if !name_input.trim().is_empty() {
+                let name = if !name_input.trim().is_empty() {
                     name_input.trim().to_owned()
-                } else if let Some(n) = info.name {
-                    n
+                } else if let Some(uri_name) = info.name {
+                    uri_name
                 } else {
-                    format!("Device-{fp}")
+                    format!("Device-{}", &fp[..6])
                 };
-                let parsed_addr = info
+                let endpoint = info
                     .host
-                    .as_deref()
                     .map(|h| format!("{h}:{}", info.port.unwrap_or(7878)));
-                if let Some(ref addr) = parsed_addr {
-                    self.config.target_addr = addr.clone();
-                }
 
-                if let Some(existing) = self
+                if let Some(idx) = self
                     .config
                     .trusted_peers
-                    .iter_mut()
-                    .find(|p| p.pubkey_hex == pubkey_hex)
+                    .iter()
+                    .position(|p| p.pubkey_hex == pubkey_hex)
                 {
-                    existing.name = final_name.clone();
-                    if parsed_addr.is_some() {
-                        existing.last_addr = parsed_addr;
+                    self.config.trusted_peers[idx].name = name.clone();
+                    if let Some(ref ep) = endpoint {
+                        self.config.trusted_peers[idx].last_addr = Some(ep.clone());
                     }
-                    self.device_feedback =
-                        Some((true, format!("Обновлено устройство {final_name} ({fp})")));
+                    self.config.selected_peer_index = idx;
                 } else {
                     self.config.trusted_peers.push(TrustedPeerEntry {
-                        name: final_name.clone(),
+                        name: name.clone(),
                         pubkey_hex,
-                        last_addr: parsed_addr,
+                        last_addr: endpoint.clone(),
                     });
-                    self.device_feedback =
-                        Some((true, format!("Добавлено устройство {final_name} ({fp})")));
+                    self.config.selected_peer_index = self.config.trusted_peers.len() - 1;
                 }
+                if let Some(ep) = endpoint {
+                    self.config.target_addr = ep;
+                    self.manual_target_override = false;
+                }
+                self.sync_trusted_live();
                 self.persist_config();
-                self.push_log(format!("Доверенное устройство: {final_name} ({fp})"));
                 self.new_peer_name.clear();
                 self.new_peer_key.clear();
+                let msg = format!("Добавлено устройство: {name}");
+                self.device_feedback = Some((true, msg.clone()));
+                self.push_log(msg);
             }
             Err(err) => {
                 self.device_feedback = Some((false, err));
@@ -723,34 +913,35 @@ impl LanBridgeApp {
     }
 
     fn handle_search_shortcut(&mut self, ctx: &egui::Context) -> bool {
-        ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+        let mut focus = false;
+        ctx.input_mut(|i| {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+                focus = true;
+            }
+            if i.key_pressed(egui::Key::Escape) && !self.search_query.is_empty() {
+                self.search_query.clear();
+            }
+        });
+        focus
     }
 
     fn apply_search_jump(&mut self) {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
         if q.is_empty() {
             return;
         }
-        if q.contains("при") || q.contains("сервер") || q.contains("listen") || q.contains("порт")
-        {
-            self.active_tab = Tab::Listener;
-        } else if q.contains("устрой")
-            || q.contains("iphone")
-            || q.contains("сопряж")
-            || q.contains("pair")
-        {
+        if q.contains("qr") || q.contains("подключ") || q.contains("устрой") || q.contains("wifi") {
             self.active_tab = Tab::Devices;
-        } else if q.contains("ключ")
-            || q.contains("sha")
-            || q.contains("ed25519")
-            || q.contains("протокол")
-            || q.contains("qr")
+        } else if q.contains("настр")
+            || q.contains("папк")
+            || q.contains("ключ")
+            || q.contains("лог")
+            || q.contains("порт")
         {
-            self.active_tab = Tab::Security;
-        } else if q.contains("журн") || q.contains("лог") || q.contains("log") {
-            self.active_tab = Tab::Logs;
-        } else if q.contains("файл") || q.contains("текст") || q.contains("чанк") || q.contains("ping") {
-            self.active_tab = Tab::Transfer;
+            self.active_tab = Tab::Settings;
+        } else if q.contains("файл") || q.contains("текст") || q.contains("отправ") || q.contains("при")
+        {
+            self.active_tab = Tab::Home;
         }
     }
 
@@ -786,7 +977,6 @@ impl LanBridgeApp {
         );
 
         child_ui.horizontal(|ui| {
-            // Logo emblem + wordmark
             let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
             paint_brand_logo(ui.painter(), logo_rect.center(), 14.5, BG_RAIL);
 
@@ -815,8 +1005,7 @@ impl LanBridgeApp {
                 );
             });
 
-            // Draggable spacer in center
-            let right_controls_w = 345.0;
+            let right_controls_w = 360.0;
             let drag_w = (ui.available_width() - right_controls_w).max(20.0);
             let (_, drag_resp) =
                 ui.allocate_exact_size(Vec2::new(drag_w, 38.0), Sense::click_and_drag());
@@ -824,9 +1013,8 @@ impl LanBridgeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            // Right side: Search + Listener shortcut + Minimize + Close
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
 
                 if window_icon_btn(ui, "×", true, "Закрыть").clicked() {
                     self.stop_listener();
@@ -837,36 +1025,17 @@ impl LanBridgeApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
 
-                // Quick listener toggle icon button
-                let (l_rect, l_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                let l_bg = if self.listener_running {
-                    ACCENT_GOLD.linear_multiply(0.20)
-                } else if l_resp.hovered() {
-                    BG_INPUT
+                let status_text = if self.listener_running {
+                    let p = self
+                        .listener_bound_addr
+                        .as_deref()
+                        .map(parse_port_from_addr)
+                        .unwrap_or(7878);
+                    format!("Готов • :{p}")
                 } else {
-                    Color32::TRANSPARENT
+                    "Приём выкл".to_owned()
                 };
-                let l_col = if self.listener_running {
-                    ACCENT_GOLD
-                } else {
-                    TEXT_SECONDARY
-                };
-                ui.painter().rect_filled(l_rect, CornerRadius::same(7), l_bg);
-                paint_nav_icon(ui.painter(), l_rect.center(), 15.0, NavIcon::Listener, l_col);
-                if l_resp
-                    .on_hover_text(if self.listener_running {
-                        "Остановить сервер приёма"
-                    } else {
-                        "Быстро запустить сервер приёма"
-                    })
-                    .clicked()
-                {
-                    if self.listener_running {
-                        self.stop_listener();
-                    } else {
-                        self.start_listener(ctx);
-                    }
-                }
+                badge_pill(ui, &status_text, self.listener_running);
 
                 let prev_q = self.search_query.clone();
                 search_box(ui, &mut self.search_query, focus_search);
@@ -913,28 +1082,18 @@ impl LanBridgeApp {
         if rail_button(
             &mut rail_ui,
             NavIcon::Transfer,
-            self.active_tab == Tab::Transfer,
-            "Передача файлов и текста",
+            self.active_tab == Tab::Home,
+            "Главная: отправка и приём",
         )
         .clicked()
         {
-            self.active_tab = Tab::Transfer;
-        }
-        if rail_button(
-            &mut rail_ui,
-            NavIcon::Listener,
-            self.active_tab == Tab::Listener,
-            "Приём подключений",
-        )
-        .clicked()
-        {
-            self.active_tab = Tab::Listener;
+            self.active_tab = Tab::Home;
         }
         if rail_button(
             &mut rail_ui,
             NavIcon::Devices,
             self.active_tab == Tab::Devices,
-            "Доверенные устройства",
+            "Подключить iPhone (QR-код)",
         )
         .clicked()
         {
@@ -943,37 +1102,22 @@ impl LanBridgeApp {
         if rail_button(
             &mut rail_ui,
             NavIcon::Security,
-            self.active_tab == Tab::Security,
-            "Ключи и безопасность",
+            self.active_tab == Tab::Settings,
+            "Настройки и журнал",
         )
         .clicked()
         {
-            self.active_tab = Tab::Security;
-        }
-        if rail_button(
-            &mut rail_ui,
-            NavIcon::Logs,
-            self.active_tab == Tab::Logs,
-            "Журнал событий",
-        )
-        .clicked()
-        {
-            self.active_tab = Tab::Logs;
+            self.active_tab = Tab::Settings;
         }
         if rail_button(&mut rail_ui, NavIcon::Folder, false, "Открыть папку приёма").clicked() {
             open_in_explorer(&self.config.out_dir);
         }
 
-        // Bottom live status avatar ring anchored cleanly at bottom-left of rail
         let av_rect = Rect::from_center_size(
             Pos2::new(rail_rect.center().x, rail_rect.bottom() - 28.0),
             Vec2::splat(34.0),
         );
-        let av_resp = ui.interact(
-            av_rect,
-            egui::Id::new("rail_status_avatar"),
-            Sense::click(),
-        );
+        let av_resp = ui.interact(av_rect, egui::Id::new("rail_status_avatar"), Sense::click());
         let ring_col = if self.listener_running {
             ACCENT_GOLD
         } else {
@@ -1003,20 +1147,18 @@ impl LanBridgeApp {
         );
 
         let tip = format!(
-            "{}\nОтпечаток: {}\nСервер: {}",
+            "{}\nIP: {}:7878\n{}",
             self.config.device_name,
-            self.identity.fingerprint_hex(),
+            self.local_ipv4,
             if self.listener_running {
-                self.listener_bound_addr
-                    .as_deref()
-                    .unwrap_or("активен")
+                "Приём активен"
             } else {
-                "остановлен"
+                "Нажмите для запуска приёма"
             }
         );
         if av_resp.on_hover_text(tip).clicked() {
             if self.listener_running {
-                self.active_tab = Tab::Listener;
+                self.active_tab = Tab::Devices;
             } else {
                 self.start_listener(ctx);
             }
@@ -1033,631 +1175,455 @@ impl LanBridgeApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(&mut ws_ui, |ui| match self.active_tab {
-                Tab::Transfer => self.render_tab_transfer(ui, ctx),
-                Tab::Listener => self.render_tab_listener(ui, ctx),
-                Tab::Devices => self.render_tab_devices(ui),
-                Tab::Security => self.render_tab_security(ui, ctx),
-                Tab::Logs => self.render_tab_logs(ui, ctx),
+                Tab::Home => self.render_tab_home(ui, ctx),
+                Tab::Devices => self.render_tab_devices(ui, ctx),
+                Tab::Settings => self.render_tab_settings(ui, ctx),
             });
     }
 
-    fn render_tab_transfer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_tab_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.config.trusted_peers.is_empty() {
+            let qr_uri = self.current_qr_uri();
+            let port = self
+                .listener_bound_addr
+                .as_deref()
+                .map(parse_port_from_addr)
+                .unwrap_or_else(|| parse_port_from_addr(&self.config.bind_addr));
+            let ep_label = format!("{}:{port}", self.local_ipv4);
+
+            section_card(
+                ui,
+                "Подключите iPhone за 10 секунд",
+                "После сканирования телефон и ПК свяжутся автоматически",
+                None,
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        paint_qr_code(ui, &qr_uri, 148.0);
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.label(
+                                egui::RichText::new("1. Откройте приложение LAN Bridge на iPhone.")
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "2. Нажмите «Сканировать QR на ПК» и наведите камеру сюда.",
+                                )
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "ПК уже ждёт подключения. Если Windows спросит про Брандмауэр — разрешите доступ для частной сети.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                badge_pill(ui, &ep_label, true);
+                                if sirocco_button(ui, "Обновить QR", false).clicked() {
+                                    self.rotate_pairing_token();
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+            ui.add_space(12.0);
+        } else {
+            // Compact connected device status bar
+            egui::Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let peer_name = self
+                            .config
+                            .trusted_peers
+                            .get(self.config.selected_peer_index)
+                            .or_else(|| self.config.trusted_peers.first())
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("iPhone");
+                        badge_pill(ui, peer_name, true);
+
+                        ui.label(
+                            egui::RichText::new(format!("• {}", self.config.target_addr))
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+
+                        if let Some(ref err) = self.listener_error {
+                            ui.label(
+                                egui::RichText::new(format!("Ошибка приёма: {err}"))
+                                    .size(11.5)
+                                    .color(DANGER),
+                            );
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if sirocco_button(ui, "QR / Устройства", false).clicked() {
+                                self.active_tab = Tab::Devices;
+                            }
+                            if sirocco_button(ui, "Ping", false).clicked() {
+                                self.trigger_ping(ctx);
+                            }
+                            if let Some((ok, ref rtt)) = self.last_ping_rtt {
+                                badge_pill(ui, rtt, ok);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
         let total_w = ui.available_width();
         let gap = 14.0;
-        let left_w = ((total_w - gap) * 0.55).max(280.0);
-        let right_w = (total_w - gap - left_w).max(220.0);
+        let left_w = ((total_w - gap) * 0.50).max(260.0);
+        let right_w = (total_w - gap - left_w).max(240.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left column: File transfer + Quick text
+            // Left column: Send to iPhone
             ui.vertical(|ui| {
                 ui.set_width(left_w);
                 ui.set_max_width(left_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
 
-                    let mut auto_resume = self.config.auto_resume;
-                    section_card(
-                        ui,
-                        "Отправка файла",
-                        "Шифрование ChaCha20-Poly1305 + SHA-256 чанки",
-                        Some(&mut auto_resume),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 10.0;
+                section_card(
+                    ui,
+                    "Отправить на iPhone",
+                    "Перетащите файл в окно или выберите вручную",
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
 
-                            // File picker / dropzone box
+                        egui::Frame::new()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((ui.available_width() - 95.0).max(80.0));
+                                        if let Some(ref p) = self.selected_file {
+                                            let fname = p
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("file");
+                                            ui.label(
+                                                egui::RichText::new(fname)
+                                                    .family(semibold_family())
+                                                    .size(13.0)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format_bytes(
+                                                    self.selected_file_size,
+                                                ))
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new("Файл не выбран")
+                                                    .size(12.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    });
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if sirocco_button(ui, "Выбрать", false).clicked() {
+                                                if let Some(path) =
+                                                    rfd::FileDialog::new().pick_file()
+                                                {
+                                                    self.set_selected_file(path);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        if let Some((done, total)) = self.send_progress {
+                            let frac = if total == 0 {
+                                1.0
+                            } else {
+                                (done as f32 / total as f32).clamp(0.0, 1.0)
+                            };
+                            paint_gold_progress(
+                                ui,
+                                frac,
+                                &format!(
+                                    "{} / {} ({:.0}%)",
+                                    format_bytes(done),
+                                    format_bytes(total),
+                                    frac * 100.0
+                                ),
+                            );
+                        }
+
+                        ui.horizontal(|ui| {
+                            let btn_label = if self.sending {
+                                "Отправка..."
+                            } else {
+                                "Отправить файл"
+                            };
+                            if sirocco_button(ui, btn_label, true).clicked() && !self.sending {
+                                self.trigger_send_file(ctx);
+                            }
+                            if let Some((ok, ref status)) = self.send_status {
+                                ui.label(
+                                    egui::RichText::new(status)
+                                        .size(11.5)
+                                        .color(if ok { SUCCESS } else { DANGER }),
+                                );
+                            }
+                        });
+                    },
+                );
+
+                section_card(
+                    ui,
+                    "Отправить текст",
+                    "Ссылки, пароли и заметки — прямо на iPhone",
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.add_sized(
+                            [ui.available_width(), 66.0],
+                            egui::TextEdit::multiline(&mut self.text_draft)
+                                .hint_text("Введите текст или вставьте Ctrl+V...")
+                                .font(FontId::proportional(12.5)),
+                        );
+                        ui.horizontal(|ui| {
+                            if sirocco_button(ui, "Отправить текст", true).clicked()
+                                && !self.sending
+                            {
+                                self.trigger_send_text(ctx);
+                            }
+                            if sirocco_button(ui, "Очистить", false).clicked() {
+                                self.text_draft.clear();
+                            }
+                        });
+                    },
+                );
+            });
+
+            // Right column: Inbox from iPhone (always listening!)
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                section_card(
+                    ui,
+                    "Получено с iPhone",
+                    "ПК принимает файлы автоматически, пока открыто окно",
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        ui.horizontal(|ui| {
+                            let port = self
+                                .listener_bound_addr
+                                .as_deref()
+                                .map(parse_port_from_addr)
+                                .unwrap_or(7878);
+                            badge_pill(
+                                ui,
+                                if self.listener_running {
+                                    "Приём включён"
+                                } else {
+                                    "Приём остановлен"
+                                },
+                                self.listener_running,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{}:{port}", self.local_ipv4))
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if sirocco_button(ui, "Открыть папку", false).clicked() {
+                                        open_in_explorer(&self.config.out_dir);
+                                    }
+                                },
+                            );
+                        });
+
+                        if let Some((ref name, done, total)) = self.recv_progress {
+                            let frac = if total == 0 {
+                                1.0
+                            } else {
+                                (done as f32 / total as f32).clamp(0.0, 1.0)
+                            };
+                            paint_gold_progress(
+                                ui,
+                                frac,
+                                &format!(
+                                    "{name}: {} / {} ({:.0}%)",
+                                    format_bytes(done),
+                                    format_bytes(total),
+                                    frac * 100.0
+                                ),
+                            );
+                        }
+
+                        if self.received_files.is_empty() && self.received_texts.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Пока ничего не получено. Отправьте файл, фото или текст с iPhone — всё сразу появится здесь.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+
+                        for f in self.received_files.iter().take(6) {
                             egui::Frame::new()
                                 .fill(BG_INPUT)
                                 .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(9))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.set_max_width((ui.available_width() - 95.0).max(80.0));
-                                            if let Some(ref p) = self.selected_file {
-                                                let fname = p
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("file");
-                                                ui.label(
-                                                    egui::RichText::new(fname)
-                                                        .family(semibold_family())
-                                                        .size(13.0)
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format_bytes(
-                                                        self.selected_file_size,
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(TEXT_SECONDARY),
-                                                );
+                                            ui.set_max_width(
+                                                (ui.available_width() - 90.0).max(80.0),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&f.name)
+                                                    .family(semibold_family())
+                                                    .size(12.5)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            let resume_note = if f.resume_offset > 0 {
+                                                " • докачан"
                                             } else {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "Перетащите файл сюда или выберите",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(TEXT_SECONDARY),
-                                                );
-                                            }
+                                                ""
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} • {} • SHA {}…{resume_note}",
+                                                    f.time,
+                                                    format_bytes(f.size),
+                                                    f.sha256_short
+                                                ))
+                                                .size(11.0)
+                                                .color(TEXT_SECONDARY),
+                                            );
                                         });
-
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if sirocco_button(ui, "Выбрать", false).clicked() {
-                                                    if let Some(path) =
-                                                        rfd::FileDialog::new().pick_file()
-                                                    {
-                                                        self.set_selected_file(path);
-                                                    }
+                                                if sirocco_button(ui, "Папка", false).clicked() {
+                                                    let folder = f
+                                                        .path
+                                                        .parent()
+                                                        .unwrap_or(&self.config.out_dir);
+                                                    open_in_explorer(folder);
                                                 }
                                             },
                                         );
                                     });
                                 });
-
-                            let mut chunk_f = self.config.chunk_size_kb as f32;
-                            let chunk_label = if self.config.chunk_size_kb >= 1024 {
-                                format!("{:.1} МБ", self.config.chunk_size_kb as f32 / 1024.0)
-                            } else {
-                                format!("{} КБ", self.config.chunk_size_kb)
-                            };
-                            if gold_slider(
-                                ui,
-                                "chunk_size_slider",
-                                "Размер чанка",
-                                &chunk_label,
-                                &mut chunk_f,
-                                64.0..=4096.0,
-                            )
-                            .changed()
-                            {
-                                let snapped = ((chunk_f / 64.0).round() as u32 * 64).clamp(64, 4096);
-                                self.config.chunk_size_kb = snapped;
-                                self.persist_config();
-                            }
-
-                            let mut abort_f = self.config.abort_after_chunks as f32;
-                            let abort_label = if self.config.abort_after_chunks == 0 {
-                                "Выкл".to_owned()
-                            } else {
-                                format!("{} чанк.", self.config.abort_after_chunks)
-                            };
-                            if gold_slider(
-                                ui,
-                                "abort_chunks_slider",
-                                "Тест обрыва (докачка)",
-                                &abort_label,
-                                &mut abort_f,
-                                0.0..=10.0,
-                            )
-                            .changed()
-                            {
-                                self.config.abort_after_chunks = abort_f.round() as u32;
-                                self.persist_config();
-                            }
-
-                            if let Some((done, total)) = self.send_progress {
-                                let frac = if total == 0 {
-                                    1.0
-                                } else {
-                                    (done as f32 / total as f32).clamp(0.0, 1.0)
-                                };
-                                paint_gold_progress(
-                                    ui,
-                                    frac,
-                                    &format!(
-                                        "{} / {} ({:.0}%)",
-                                        format_bytes(done),
-                                        format_bytes(total),
-                                        frac * 100.0
-                                    ),
-                                );
-                            }
-
-                            ui.horizontal(|ui| {
-                                let btn_label = if self.sending {
-                                    "Отправка..."
-                                } else {
-                                    "Отправить файл"
-                                };
-                                if sirocco_button(ui, btn_label, true).clicked() && !self.sending {
-                                    self.trigger_send_file(ctx);
-                                }
-                                if let Some((ok, ref status)) = self.send_status {
-                                    ui.label(
-                                        egui::RichText::new(status)
-                                            .size(11.5)
-                                            .color(if ok { SUCCESS } else { DANGER }),
-                                    );
-                                }
-                            });
-                        },
-                    );
-                    if auto_resume != self.config.auto_resume {
-                        self.config.auto_resume = auto_resume;
-                        self.persist_config();
-                    }
-
-                    section_card(
-                        ui,
-                        "Быстрый текст",
-                        "Мгновенная отправка буфера обмена на iPhone",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            ui.add_sized(
-                                [ui.available_width(), 64.0],
-                                egui::TextEdit::multiline(&mut self.text_draft)
-                                    .hint_text("Введите текст или заметку...")
-                                    .font(FontId::proportional(12.5)),
-                            );
-                            ui.horizontal(|ui| {
-                                if sirocco_button(ui, "Отправить текст", true).clicked()
-                                    && !self.sending
-                                {
-                                    self.trigger_send_text(ctx);
-                                }
-                                if sirocco_button(ui, "Очистить", false).clicked() {
-                                    self.text_draft.clear();
-                                }
-                            });
-                        },
-                    );
-            });
-
-            // Right column: Target + Checks
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                ui.set_max_width(right_w);
-                ui.spacing_mut().item_spacing.y = 12.0;
-
-                    section_card(
-                        ui,
-                        "Подключение",
-                        "Выбор адреса и доверенного устройства",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 10.0;
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Адрес")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let resp = ui.add_sized(
-                                            [165.0, 26.0],
-                                            egui::TextEdit::singleline(&mut self.config.target_addr)
-                                                .font(FontId::proportional(12.0)),
-                                        );
-                                        if resp.changed() {
-                                            self.persist_config();
-                                        }
-                                    },
-                                );
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Устройство")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let selected_label = self
-                                            .config
-                                            .trusted_peers
-                                            .get(self.config.selected_peer_index)
-                                            .map(|p| p.name.as_str())
-                                            .unwrap_or("Не выбрано");
-                                        let mut peer_changed = false;
-                                        egui::ComboBox::from_id_salt("peer_combo")
-                                            .width(165.0)
-                                            .selected_text(selected_label)
-                                            .show_ui(ui, |ui| {
-                                                for (idx, peer) in
-                                                    self.config.trusted_peers.iter().enumerate()
-                                                {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.config.selected_peer_index,
-                                                            idx,
-                                                            &peer.name,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        peer_changed = true;
-                                                    }
-                                                }
-                                            });
-                                        if peer_changed {
-                                            self.persist_config();
-                                        }
-                                    },
-                                );
-                            });
-
-                            ui.horizontal(|ui| {
-                                if sirocco_button(ui, "Ping", false).clicked() {
-                                    self.trigger_ping(ctx);
-                                }
-                                if let Some((ok, ref rtt)) = self.last_ping_rtt {
-                                    badge_pill(ui, rtt, ok);
-                                } else {
-                                    badge_pill(
-                                        ui,
-                                        &format!("Доверено: {}", self.config.trusted_peers.len()),
-                                        false,
-                                    );
-                                }
-                            });
-                        },
-                    );
-
-                    section_card(
-                        ui,
-                        "Проверки",
-                        "Контроль целостности и поведение клиента",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            let mut changed = false;
-                            changed |= sirocco_checkbox(
-                                ui,
-                                "SHA-256 каждого чанка",
-                                &mut self.config.verify_chunks,
-                            )
-                            .changed();
-                            changed |= sirocco_checkbox(
-                                ui,
-                                "Автодокачка (.part)",
-                                &mut self.config.auto_resume,
-                            )
-                            .changed();
-                            changed |= sirocco_checkbox(
-                                ui,
-                                "TCP_NODELAY (низкая задержка)",
-                                &mut self.config.tcp_nodelay,
-                            )
-                            .changed();
-                            changed |= sirocco_checkbox(
-                                ui,
-                                "Открывать папку после приёма",
-                                &mut self.config.open_folder_on_done,
-                            )
-                            .changed();
-                            changed |= sirocco_checkbox(
-                                ui,
-                                "Очищать текст после отправки",
-                                &mut self.config.clear_text_after_send,
-                            )
-                            .changed();
-
-                            if changed {
-                                self.sync_flags();
-                                self.persist_config();
-                            }
-                        },
-                    );
-            });
-        });
-    }
-
-    fn render_tab_listener(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_w = ui.available_width();
-        let gap = 14.0;
-        let left_w = ((total_w - gap) * 0.52).max(260.0);
-        let right_w = (total_w - gap - left_w).max(220.0);
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                ui.set_max_width(left_w);
-                ui.spacing_mut().item_spacing.y = 12.0;
-
-                    let mut running_toggle = self.listener_running;
-                    section_card(
-                        ui,
-                        "Сервер приёма",
-                        "Приём файлов и текста по TCP (Responder)",
-                        Some(&mut running_toggle),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Адрес (bind)")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_sized(
-                                                [170.0, 26.0],
-                                                egui::TextEdit::singleline(
-                                                    &mut self.config.bind_addr,
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            self.persist_config();
-                                        }
-                                    },
-                                );
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Папка сохранения")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
-                            let mut out_str = self.config.out_dir.to_string_lossy().into_owned();
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_sized(
-                                        [(ui.available_width() - 145.0).max(100.0), 26.0],
-                                        egui::TextEdit::singleline(&mut out_str),
-                                    )
-                                    .changed()
-                                {
-                                    self.config.out_dir = PathBuf::from(&out_str);
-                                    self.persist_config();
-                                }
-                                if sirocco_button(ui, "Обзор", false).clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.config.out_dir = dir;
-                                        self.persist_config();
-                                    }
-                                }
-                                if sirocco_button(ui, "Открыть", false).clicked() {
-                                    open_in_explorer(&self.config.out_dir);
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                if self.listener_running {
-                                    let addr = self
-                                        .listener_bound_addr
-                                        .as_deref()
-                                        .unwrap_or(&self.config.bind_addr);
-                                    badge_pill(ui, &format!("Слушает {addr}"), true);
-                                    if self.mdns_advertiser.is_some() {
-                                        badge_pill(ui, "mDNS: _drop._tcp", true);
-                                    }
-                                } else {
-                                    badge_pill(ui, "Остановлен", false);
-                                }
-                            });
-                        },
-                    );
-
-                    if running_toggle != self.listener_running {
-                        if running_toggle {
-                            self.start_listener(ctx);
-                        } else {
-                            self.stop_listener();
                         }
-                    }
 
-                    section_card(
-                        ui,
-                        "Входящий текст",
-                        "Последние сообщения от сопряжённых устройств",
-                        None,
-                        |ui| {
-                            if self.received_texts.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("Сообщений пока нет")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            } else {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                for item in self.received_texts.iter().take(6) {
-                                    egui::Frame::new()
-                                        .fill(BG_INPUT)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(egui::Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} • {}",
-                                                        item.time, item.peer_fp
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if sirocco_button(ui, "Копировать", false)
-                                                            .clicked()
-                                                        {
-                                                            ctx.copy_text(item.text.clone());
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.label(
-                                                egui::RichText::new(&item.text)
-                                                    .size(12.5)
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                        });
-                                }
-                            }
-                        },
-                    );
-            });
-
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                ui.set_max_width(right_w);
-                ui.spacing_mut().item_spacing.y = 12.0;
-
-                    section_card(
-                        ui,
-                        "Принятые файлы",
-                        "Проверка SHA-256 и атомарное сохранение",
-                        None,
-                        |ui| {
-                            if let Some((ref name, done, total)) = self.recv_progress {
-                                let frac = if total == 0 {
-                                    1.0
-                                } else {
-                                    (done as f32 / total as f32).clamp(0.0, 1.0)
-                                };
-                                paint_gold_progress(
-                                    ui,
-                                    frac,
-                                    &format!("{name}: {} / {}", format_bytes(done), format_bytes(total)),
-                                );
-                                ui.add_space(6.0);
-                            }
-
-                            if self.received_files.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("Принятых файлов пока нет")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            } else {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                for f in self.received_files.iter().take(6) {
-                                    egui::Frame::new()
-                                        .fill(BG_INPUT)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(egui::Margin::same(8))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&f.name)
-                                                        .family(semibold_family())
-                                                        .size(12.5)
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        badge_pill(
-                                                            ui,
-                                                            &format!("SHA {}…", f.sha256_short),
-                                                            true,
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            let info = if f.resume_offset > 0 {
-                                                format!(
-                                                    "{} • {} • докачка с {}",
-                                                    f.time,
-                                                    format_bytes(f.size),
-                                                    format_bytes(f.resume_offset)
-                                                )
-                                            } else {
-                                                format!("{} • {}", f.time, format_bytes(f.size))
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(info)
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                            );
-                                        });
-                                }
-                            }
-                        },
-                    );
-
-                    section_card(
-                        ui,
-                        "Фильтры приёма",
-                        "Разрешённые типы входящих данных",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            let mut strict_tofu = true;
-                            let _ = sirocco_checkbox(
-                                ui,
-                                "Только доверенные ключи (TOFU)",
-                                &mut strict_tofu,
-                            );
-                            let mut ch = false;
-                            ch |= sirocco_checkbox(
-                                ui,
-                                "Принимать текстовые сообщения",
-                                &mut self.config.accept_text,
-                            )
-                            .changed();
-                            ch |= sirocco_checkbox(
-                                ui,
-                                "Принимать файлы",
-                                &mut self.config.accept_files,
-                            )
-                            .changed();
-                            if ch {
-                                self.sync_flags();
-                                self.persist_config();
-                            }
-                        },
-                    );
+                        for item in self.received_texts.iter().take(5) {
+                            egui::Frame::new()
+                                .fill(BG_INPUT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} • сообщение",
+                                                item.time
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if sirocco_button(ui, "Копировать", false).clicked()
+                                                {
+                                                    ctx.copy_text(item.text.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(&item.text)
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                        }
+                    },
+                );
             });
         });
     }
 
-    fn render_tab_devices(&mut self, ui: &mut egui::Ui) {
+    fn render_tab_devices(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let total_w = ui.available_width();
         let gap = 14.0;
-        let left_w = ((total_w - gap) * 0.52).max(260.0);
-        let right_w = (total_w - gap - left_w).max(220.0);
+        let left_w = ((total_w - gap) * 0.48).max(250.0);
+        let right_w = (total_w - gap - left_w).max(250.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
+            // Left: QR pairing + Wi-Fi Bonjour
             ui.vertical(|ui| {
                 ui.set_width(left_w);
                 ui.set_max_width(left_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
+
+                let qr_uri = self.current_qr_uri();
+                let pairing_port = self
+                    .listener_bound_addr
+                    .as_deref()
+                    .map(parse_port_from_addr)
+                    .unwrap_or_else(|| parse_port_from_addr(&self.config.bind_addr));
+                let ep_label = format!("{}:{pairing_port}", self.local_ipv4);
+
+                section_card(
+                    ui,
+                    "QR-код для подключения iPhone",
+                    "Отсканируйте камерой на телефоне — ключи обменяются сами",
+                    None,
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            paint_qr_code(ui, &qr_uri, 192.0);
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                badge_pill(ui, &ep_label, true);
+                                if sirocco_button(ui, "Обновить QR", false).clicked() {
+                                    self.rotate_pairing_token();
+                                }
+                            });
+                        });
+                    },
+                );
 
                 let discovered = self
                     .mdns_browser
@@ -1667,13 +1633,13 @@ impl LanBridgeApp {
                 section_card(
                     ui,
                     "Найдены в Wi-Fi (_drop._tcp)",
-                    "Автообнаружение устройств по mDNS / Bonjour",
+                    "Устройства рядом в вашей локальной сети",
                     None,
                     |ui| {
                         if discovered.is_empty() {
                             ui.label(
                                 egui::RichText::new(
-                                    "Поблизости устройств не найдено. Откройте приложение на iPhone или запустите приём.",
+                                    "Устройства рядом не обнаружены. Откройте приложение на iPhone в той же сети Wi-Fi.",
                                 )
                                 .size(12.0)
                                 .color(TEXT_SECONDARY),
@@ -1700,12 +1666,9 @@ impl LanBridgeApp {
                                                         .color(TEXT_PRIMARY),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{ep} • fp: {}",
-                                                        peer.fingerprint
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(TEXT_SECONDARY),
+                                                    egui::RichText::new(&ep)
+                                                        .size(11.5)
+                                                        .color(TEXT_SECONDARY),
                                                 );
                                             });
                                             ui.with_layout(
@@ -1713,10 +1676,8 @@ impl LanBridgeApp {
                                                 |ui| {
                                                     if sirocco_button(ui, "Выбрать", true).clicked()
                                                     {
-                                                        pick_addr = Some((
-                                                            ep.clone(),
-                                                            peer.name.clone(),
-                                                        ));
+                                                        pick_addr =
+                                                            Some((ep.clone(), peer.name.clone()));
                                                     }
                                                 },
                                             );
@@ -1725,120 +1686,155 @@ impl LanBridgeApp {
                             }
                             if let Some((addr, name)) = pick_addr {
                                 self.config.target_addr = addr.clone();
+                                self.manual_target_override = false;
                                 self.persist_config();
-                                self.push_log(format!("Выбран mDNS-узел {name} ({addr})"));
-                                self.active_tab = Tab::Transfer;
+                                self.push_log(format!("Выбран узел Wi-Fi {name} ({addr})"));
+                                self.active_tab = Tab::Home;
                             }
                         }
                     },
                 );
-
-                section_card(
-                        ui,
-                        "Доверенные устройства",
-                        "Только эти ключи Ed25519 допускаются к хендшейку",
-                        None,
-                        |ui| {
-                            if self.config.trusted_peers.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Список пуст. Добавьте ключ iPhone или свой ключ для теста на localhost.",
-                                    )
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                                );
-                            } else {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                let mut remove_idx: Option<usize> = None;
-                                for (idx, peer) in self.config.trusted_peers.iter().enumerate() {
-                                    let fp = crate::crypto::parse_public_key_hex(&peer.pubkey_hex)
-                                        .map(|k| fingerprint_hex(&k))
-                                        .unwrap_or_else(|_| "invalid".to_owned());
-
-                                    egui::Frame::new()
-                                        .fill(BG_INPUT)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(egui::Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&peer.name)
-                                                            .family(semibold_family())
-                                                            .size(13.0)
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(format!("fp: {fp}"))
-                                                            .size(11.5)
-                                                            .color(TEXT_SECONDARY),
-                                                    );
-                                                });
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if sirocco_button(ui, "Удалить", false)
-                                                            .clicked()
-                                                        {
-                                                            remove_idx = Some(idx);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-                                }
-                                if let Some(idx) = remove_idx {
-                                    let removed = self.config.trusted_peers.remove(idx);
-                                    if self.config.selected_peer_index
-                                        >= self.config.trusted_peers.len()
-                                    {
-                                        self.config.selected_peer_index = 0;
-                                    }
-                                    self.persist_config();
-                                    self.push_log(format!("Удалено устройство {}", removed.name));
-                                }
-                            }
-                        },
-                    );
             });
 
+            // Right: Trusted devices + Manual fallback
             ui.vertical(|ui| {
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
 
                 section_card(
-                        ui,
-                        "Добавить устройство",
-                        "Поддержка hex, base64, .pub или lanbridge://pair?...",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
+                    ui,
+                    "Подключённые устройства",
+                    "Доверенные ключи Ed25519 для зашифрованной передачи",
+                    None,
+                    |ui| {
+                        if self.config.trusted_peers.is_empty() {
                             ui.label(
-                                egui::RichText::new("Имя устройства (необязательно)")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
+                                egui::RichText::new(
+                                    "Пока нет подключённых устройств. Отсканируйте QR-код слева на iPhone.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
                             );
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let mut remove_idx: Option<usize> = None;
+                            let mut select_idx: Option<usize> = None;
+                            for (idx, peer) in self.config.trusted_peers.iter().enumerate() {
+                                let is_active = self.config.selected_peer_index == idx;
+                                let fp = crate::crypto::parse_public_key_hex(&peer.pubkey_hex)
+                                    .map(|k| fingerprint_hex(&k))
+                                    .unwrap_or_else(|_| "invalid".to_owned());
+
+                                egui::Frame::new()
+                                    .fill(BG_INPUT)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if is_active {
+                                            ACCENT_GOLD
+                                        } else {
+                                            BORDER_INPUT
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&peer.name)
+                                                        .family(semibold_family())
+                                                        .size(13.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                let sub = match peer.last_addr {
+                                                    Some(ref a) => format!("{a} • fp: {fp}"),
+                                                    None => format!("fp: {fp}"),
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(sub)
+                                                        .size(11.0)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if sirocco_button(ui, "Удалить", false).clicked()
+                                                    {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                    if !is_active
+                                                        && sirocco_button(ui, "Выбрать", true)
+                                                            .clicked()
+                                                    {
+                                                        select_idx = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                            if let Some(idx) = select_idx {
+                                self.config.selected_peer_index = idx;
+                                if let Some(ref addr) = self.config.trusted_peers[idx].last_addr {
+                                    self.config.target_addr = addr.clone();
+                                    self.manual_target_override = false;
+                                }
+                                self.persist_config();
+                                self.active_tab = Tab::Home;
+                            }
+                            if let Some(idx) = remove_idx {
+                                let removed = self.config.trusted_peers.remove(idx);
+                                if self.config.selected_peer_index
+                                    >= self.config.trusted_peers.len()
+                                {
+                                    self.config.selected_peer_index = 0;
+                                }
+                                self.sync_trusted_live();
+                                self.persist_config();
+                                self.push_log(format!("Удалено устройство {}", removed.name));
+                            }
+                        }
+
+                        if let Some((ok, ref msg)) = self.device_feedback {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.5)
+                                    .color(if ok { SUCCESS } else { DANGER }),
+                            );
+                        }
+                    },
+                );
+
+                section_card(
+                    ui,
+                    "Добавить вручную",
+                    "Резервный способ по ключу или URI",
+                    None,
+                    |ui| {
+                        let toggle_label = if self.show_manual_pair {
+                            "Скрыть форму"
+                        } else {
+                            "Открыть форму ручного ввода"
+                        };
+                        if sirocco_button(ui, toggle_label, false).clicked() {
+                            self.show_manual_pair = !self.show_manual_pair;
+                        }
+                        if self.show_manual_pair {
+                            ui.add_space(6.0);
+                            ui.spacing_mut().item_spacing.y = 8.0;
                             ui.add_sized(
                                 [ui.available_width(), 26.0],
                                 egui::TextEdit::singleline(&mut self.new_peer_name)
-                                    .hint_text("Например: iPhone 15"),
-                            );
-
-                            ui.label(
-                                egui::RichText::new("Публичный ключ или URI сопряжения")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
+                                    .hint_text("Имя устройства (например, iPhone)"),
                             );
                             ui.add_sized(
-                                [ui.available_width(), 54.0],
+                                [ui.available_width(), 48.0],
                                 egui::TextEdit::multiline(&mut self.new_peer_key)
                                     .hint_text("lanbridge://pair?pk=... или 64-символьный hex"),
                             );
-
                             ui.horizontal(|ui| {
                                 if sirocco_button(ui, "Добавить", true).clicked() {
                                     let n = self.new_peer_name.clone();
@@ -1850,31 +1846,19 @@ impl LanBridgeApp {
                                         self.new_peer_key = path.to_string_lossy().into_owned();
                                     }
                                 }
-                                if sirocco_button(ui, "Себя (localhost)", false).clicked() {
-                                    let name = format!("{} (localhost)", self.config.device_name);
-                                    let hex_key = hex::encode(self.identity.public_key_bytes());
-                                    self.add_trusted_peer(name, hex_key);
-                                }
                             });
-
-                            if let Some((ok, ref msg)) = self.device_feedback {
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .size(11.5)
-                                        .color(if ok { SUCCESS } else { DANGER }),
-                                );
-                            }
-                        },
-                    );
+                        }
+                    },
+                );
             });
         });
     }
 
-    fn render_tab_security(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_tab_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let total_w = ui.available_width();
         let gap = 14.0;
-        let left_w = ((total_w - gap) * 0.56).max(280.0);
-        let right_w = (total_w - gap - left_w).max(220.0);
+        let left_w = ((total_w - gap) * 0.50).max(260.0);
+        let right_w = (total_w - gap - left_w).max(240.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -1885,143 +1869,174 @@ impl LanBridgeApp {
                 ui.spacing_mut().item_spacing.y = 12.0;
 
                 section_card(
-                        ui,
-                        "Идентификация этого ПК",
-                        "Постоянная пара ключей Ed25519 для взаимной аутентификации",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
+                    ui,
+                    "Папка и отправка",
+                    "Основные параметры приложения на ПК",
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 9.0;
 
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Имя ПК")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_sized(
-                                                [210.0, 26.0],
-                                                egui::TextEdit::singleline(
-                                                    &mut self.config.device_name,
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            self.persist_config();
-                                        }
-                                    },
-                                );
-                            });
-
-                            let fp = self.identity.fingerprint_hex();
-                            let pk_bytes = self.identity.public_key_bytes();
-                            let mut pk_hex = hex::encode(pk_bytes);
-                            let mut pk_b64 = BASE64.encode(pk_bytes);
-                            let pairing_port = self
-                                .listener_bound_addr
-                                .as_deref()
-                                .map(parse_port_from_addr)
-                                .unwrap_or_else(|| parse_port_from_addr(&self.config.bind_addr));
-                            let mut uri = build_pairing_uri_with_endpoint(
-                                &self.identity,
-                                &self.config.device_name,
-                                Some(&self.local_ipv4),
-                                Some(pairing_port),
+                        ui.label(
+                            egui::RichText::new("Папка сохранения принятых файлов")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.horizontal(|ui| {
+                            let mut path_str = self.config.out_dir.to_string_lossy().into_owned();
+                            let w = (ui.available_width() - 180.0).max(100.0);
+                            ui.add_sized(
+                                [w, 26.0],
+                                egui::TextEdit::singleline(&mut path_str)
+                                    .interactive(false)
+                                    .font(FontId::proportional(11.5)),
                             );
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Отпечаток")
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if sirocco_button(ui, "Копировать", false).clicked() {
-                                            ctx.copy_text(fp.clone());
-                                            self.security_feedback =
-                                                Some((true, "Отпечаток скопирован".to_owned()));
-                                        }
-                                        badge_pill(ui, &fp, true);
-                                    },
-                                );
-                            });
-
-                            readonly_copy_row(
-                                ui,
-                                ctx,
-                                "Публичный ключ (hex)",
-                                &mut pk_hex,
-                                &mut self.security_feedback,
-                            );
-                            readonly_copy_row(
-                                ui,
-                                ctx,
-                                "Публичный ключ (base64)",
-                                &mut pk_b64,
-                                &mut self.security_feedback,
-                            );
-                            readonly_copy_row(
-                                ui,
-                                ctx,
-                                "URI сопряжения (QR)",
-                                &mut uri,
-                                &mut self.security_feedback,
-                            );
-
-                            ui.horizontal(|ui| {
-                                if sirocco_button(ui, "Экспорт .pub", false).clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_file_name("pc-identity.key.pub")
-                                        .save_file()
-                                    {
-                                        match fs::write(&path, format!("{pk_hex}\n")) {
-                                            Ok(()) => {
-                                                self.security_feedback = Some((
-                                                    true,
-                                                    format!("Сохранено в {}", path.display()),
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                self.security_feedback =
-                                                    Some((false, e.to_string()));
-                                            }
-                                        }
-                                    }
+                            if sirocco_button(ui, "Выбрать", false).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.config.out_dir = dir;
+                                    self.persist_config();
                                 }
-                                if sirocco_button(ui, "Сгенерировать новый ключ", false).clicked()
-                                {
-                                    let new_id = IdentityKeyPair::generate();
-                                    let key_path = self.data_dir.join("identity.key");
-                                    let pub_path = self.data_dir.join("identity.key.pub");
-                                    let _ = new_id.save_to_file(&key_path);
-                                    let _ = fs::write(
-                                        &pub_path,
-                                        format!("{}\n", hex::encode(new_id.public_key_bytes())),
-                                    );
-                                    let new_fp = new_id.fingerprint_hex();
-                                    self.identity = new_id;
-                                    self.push_log(format!("Сгенерирован новый ключ (fp={new_fp})"));
-                                    self.security_feedback = Some((
-                                        true,
-                                        format!("Ключ обновлён (fp={new_fp})"),
-                                    ));
-                                }
-                            });
-
-                            if let Some((ok, ref msg)) = self.security_feedback {
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .size(11.5)
-                                        .color(if ok { SUCCESS } else { DANGER }),
-                                );
                             }
-                        },
-                    );
+                            if sirocco_button(ui, "Открыть", false).clicked() {
+                                open_in_explorer(&self.config.out_dir);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Имя этого ПК")
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized(
+                                            [195.0, 26.0],
+                                            egui::TextEdit::singleline(&mut self.config.device_name),
+                                        )
+                                        .changed()
+                                    {
+                                        self.persist_config();
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Адрес iPhone (IP:порт)")
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized(
+                                            [195.0, 26.0],
+                                            egui::TextEdit::singleline(&mut self.config.target_addr),
+                                        )
+                                        .changed()
+                                    {
+                                        self.manual_target_override = true;
+                                        self.persist_config();
+                                    }
+                                },
+                            );
+                        });
+
+                        let mut chunk_f = self.config.chunk_size_kb as f32;
+                        let chunk_label = if self.config.chunk_size_kb >= 1024 {
+                            format!("{:.1} МБ", self.config.chunk_size_kb as f32 / 1024.0)
+                        } else {
+                            format!("{} КБ", self.config.chunk_size_kb)
+                        };
+                        if gold_slider(
+                            ui,
+                            "settings_chunk_slider",
+                            "Размер чанка",
+                            &chunk_label,
+                            &mut chunk_f,
+                            64.0..=4096.0,
+                        )
+                        .changed()
+                        {
+                            self.config.chunk_size_kb =
+                                ((chunk_f / 64.0).round() as u32 * 64).clamp(64, 4096);
+                            self.persist_config();
+                        }
+
+                        let mut changed = false;
+                        changed |= sirocco_checkbox(
+                            ui,
+                            "Открывать папку после приёма файла",
+                            &mut self.config.open_folder_on_done,
+                        )
+                        .changed();
+                        changed |= sirocco_checkbox(
+                            ui,
+                            "Очищать поле текста после отправки",
+                            &mut self.config.clear_text_after_send,
+                        )
+                        .changed();
+                        if changed {
+                            self.sync_flags();
+                            self.persist_config();
+                        }
+                    },
+                );
+
+                section_card(
+                    ui,
+                    "Ключ этого ПК (Ed25519)",
+                    "Отпечаток и резервная строка для сопряжения",
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Отпечаток:")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            badge_pill(ui, &self.identity.fingerprint_hex(), true);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if sirocco_button(ui, "Сбросить ключ", false).clicked() {
+                                        let new_id = IdentityKeyPair::generate();
+                                        let _ = new_id
+                                            .save_to_file(&self.data_dir.join("identity.key"));
+                                        let _ = fs::write(
+                                            self.data_dir.join("identity.key.pub"),
+                                            format!("{}\n", hex::encode(new_id.public_key_bytes())),
+                                        );
+                                        self.identity = new_id;
+                                        self.security_feedback =
+                                            Some((true, "Создан новый ключ".to_owned()));
+                                        self.push_log("Перевыпущен ключ Ed25519 ПК".to_owned());
+                                    }
+                                },
+                            );
+                        });
+                        let mut uri = self.current_qr_uri();
+                        readonly_copy_row(
+                            ui,
+                            ctx,
+                            "URI сопряжения",
+                            &mut uri,
+                            &mut self.security_feedback,
+                        );
+                        if let Some((ok, ref msg)) = self.security_feedback {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.5)
+                                    .color(if ok { SUCCESS } else { DANGER }),
+                            );
+                        }
+                    },
+                );
             });
 
             ui.vertical(|ui| {
@@ -2029,94 +2044,77 @@ impl LanBridgeApp {
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
 
-                let pairing_port = self
-                    .listener_bound_addr
-                    .as_deref()
-                    .map(parse_port_from_addr)
-                    .unwrap_or_else(|| parse_port_from_addr(&self.config.bind_addr));
-                let qr_uri = build_pairing_uri_with_endpoint(
-                    &self.identity,
-                    &self.config.device_name,
-                    Some(&self.local_ipv4),
-                    Some(pairing_port),
-                );
-                let ep_label = format!("{}:{pairing_port}", self.local_ipv4);
-
                 section_card(
                     ui,
-                    "QR-код для сопряжения iPhone",
-                    "Отсканируйте камерой в приложении LAN Bridge",
+                    "Сеть и Брандмауэр Windows",
+                    "Если iPhone не может подключиться к ПК по Wi-Fi",
                     None,
                     |ui| {
-                        ui.vertical_centered(|ui| {
-                            paint_qr_code(ui, &qr_uri, 176.0);
-                            ui.add_space(8.0);
-                            badge_pill(ui, &ep_label, true);
-                        });
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let port = self
+                            .listener_bound_addr
+                            .as_deref()
+                            .map(parse_port_from_addr)
+                            .unwrap_or(7878);
+                        spec_row(ui, "Адрес ПК в сети", &format!("{}:{port}", self.local_ipv4));
+                        spec_row(ui, "Шифрование", "Ed25519 + ChaCha20-Poly1305");
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Убедитесь, что ПК и iPhone в одной сети Wi-Fi, а для lan-bridge.exe разрешён входящий TCP-порт 7878 в Брандмауэре Windows.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                        );
                     },
                 );
 
                 section_card(
-                        ui,
-                        "Протокол LAN Bridge v1",
-                        "Криптографические примитивы (1-в-1 с CryptoKit)",
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            spec_row(ui, "Версия фрейма", "LBR1 (132 Б hello)");
-                            spec_row(ui, "Хендшейк", "X25519 + Ed25519");
-                            spec_row(ui, "KDF", "HKDF-SHA256");
-                            spec_row(ui, "Шифрование", "ChaCha20-Poly1305");
-                            spec_row(ui, "Целостность", "SHA-256 чанк + файл");
-                            spec_row(ui, "Макс. фрейм", "4 МиБ (4 194 304 Б)");
-                        },
-                    );
+                    ui,
+                    "Журнал событий",
+                    "Последние события передачи и подключений",
+                    None,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if sirocco_button(ui, "Копировать", false).clicked() {
+                                ctx.copy_text(self.logs.join("\n"));
+                            }
+                            if sirocco_button(ui, "Очистить", false).clicked() {
+                                self.logs.clear();
+                            }
+                        });
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(16, 14, 13))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(190.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        if self.logs.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("Пока пусто")
+                                                    .size(11.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        } else {
+                                            for line in &self.logs {
+                                                ui.label(
+                                                    egui::RichText::new(line)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
+                    },
+                );
             });
         });
-    }
-
-    fn render_tab_logs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section_card(
-            ui,
-            "Журнал событий",
-            "История подключений, ошибок и передач файлов",
-            None,
-            |ui| {
-                ui.horizontal(|ui| {
-                    if sirocco_button(ui, "Копировать всё", false).clicked() {
-                        ctx.copy_text(self.logs.join("\n"));
-                    }
-                    if sirocco_button(ui, "Очистить", false).clicked() {
-                        self.logs.clear();
-                    }
-                });
-                ui.add_space(6.0);
-
-                let q = self.search_query.trim().to_ascii_lowercase();
-                egui::Frame::new()
-                    .fill(BG_INPUT)
-                    .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_height(350.0);
-                        egui::ScrollArea::vertical()
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for line in &self.logs {
-                                    if !q.is_empty() && !line.to_ascii_lowercase().contains(&q) {
-                                        continue;
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .size(11.5)
-                                            .color(TEXT_VALUE),
-                                    );
-                                }
-                            });
-                    });
-            },
-        );
     }
 }
 
@@ -2126,10 +2124,20 @@ impl eframe::App for LanBridgeApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.listener_started_once {
+            self.listener_started_once = true;
+            self.start_listener(ctx);
+        }
+
         self.drain_events();
+        self.auto_sync_mdns_target();
+
+        if self.listener_running || self.sending || self.recv_progress.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
         let focus_search = self.handle_search_shortcut(ctx);
 
-        // Handle dropped files anywhere over the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2140,7 +2148,7 @@ impl eframe::App for LanBridgeApp {
         if let Some(first_file) = dropped.into_iter().next() {
             if first_file.is_file() {
                 self.set_selected_file(first_file);
-                self.active_tab = Tab::Transfer;
+                self.active_tab = Tab::Home;
             }
         }
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -2172,7 +2180,6 @@ impl eframe::App for LanBridgeApp {
                 self.render_rail(ui, rail_rect, ctx);
                 self.render_workspace(ui, workspace_rect, ctx);
 
-                // Bottom-right corner resize grip
                 let rect = ui.max_rect();
                 let grip_rect = Rect::from_min_max(
                     Pos2::new(rect.right() - 16.0, rect.bottom() - 16.0),
@@ -2208,12 +2215,25 @@ impl eframe::App for LanBridgeApp {
                     ui.painter().text(
                         overlay.center(),
                         Align2::CENTER_CENTER,
-                        "Отпустите файл для отправки через LAN Bridge",
+                        "Отпустите файл для отправки на iPhone",
                         FontId::new(16.0, semibold_family()),
                         ACCENT_GOLD,
                     );
                 }
             });
+    }
+}
+
+fn friendly_network_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("timed out") || lower.contains("10060") {
+        "iPhone не отвечает (проверьте Wi-Fi и откройте приложение на iPhone)".to_owned()
+    } else if lower.contains("refused") || lower.contains("10061") {
+        "iPhone не готов к приёму (откройте вкладку «Входящие» на iPhone)".to_owned()
+    } else if lower.contains("untrusted") {
+        "Телефон не доверяет ключу ПК — переподключите по QR".to_owned()
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -2258,7 +2278,10 @@ fn paint_gold_progress(ui: &mut egui::Ui, fraction: f32, text: &str) {
     if fraction > 0.0 {
         let fill = Rect::from_min_max(
             rect.min,
-            Pos2::new(rect.left() + rect.width() * fraction.clamp(0.0, 1.0), rect.bottom()),
+            Pos2::new(
+                rect.left() + rect.width() * fraction.clamp(0.0, 1.0),
+                rect.bottom(),
+            ),
         );
         ui.painter()
             .rect_filled(fill, CornerRadius::same(6), ACCENT_GOLD);
@@ -2308,8 +2331,10 @@ fn spec_row(ui: &mut egui::Ui, key: &str, val: &str) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_gui_connection(
     socket: TcpStream,
+    prefix: [u8; 4],
     identity: &IdentityKeyPair,
     trusted: &TrustedPeers,
     out_dir: &Path,
@@ -2317,11 +2342,11 @@ async fn handle_gui_connection(
     tx: &mpsc::Sender<UiEvent>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let mut stream = SecureStream::accept_responder(socket, identity, trusted)
+    let mut stream = SecureStream::accept_responder_with_prefix(socket, prefix, identity, trusted)
         .await
         .map_err(|e| format!("хендшейк отклонён: {e}"))?;
     let peer_fp = stream.peer_fingerprint();
-    let _ = tx.send(UiEvent::Log(format!("Хендшейк OK (peer fp={peer_fp})")));
+    let _ = tx.send(UiEvent::Log(format!("Подключён узел {peer_fp}")));
     ctx.request_repaint();
 
     loop {
@@ -2341,7 +2366,7 @@ async fn handle_gui_connection(
                     }));
                 } else {
                     let _ = tx.send(UiEvent::Log(format!(
-                        "Текст от {peer_fp} отклонён фильтром"
+                        "Текст от {peer_fp} отклонён настройкой"
                     )));
                 }
                 ctx.request_repaint();
@@ -2363,7 +2388,7 @@ async fn handle_gui_connection(
                         .await
                         .map_err(|e| e.to_string())?;
                     let _ = tx.send(UiEvent::Log(format!(
-                        "Файл {name} от {peer_fp} отклонён фильтром"
+                        "Файл {name} от {peer_fp} отклонён настройкой"
                     )));
                     ctx.request_repaint();
                     continue;

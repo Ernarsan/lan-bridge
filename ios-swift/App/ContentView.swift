@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @EnvironmentObject private var state: AppState
-    @State private var selectedTab: SiroccoTabItem = .transfer
+    @State private var selectedTab: SiroccoTabItem = .send
+    @State private var showScanner = false
 
     public init() {}
 
@@ -42,8 +43,14 @@ public struct ContentView: View {
             SiroccoFloatingTabBar(
                 selection: $selectedTab,
                 isListenerActive: state.isListenerActive,
+                inboxCount: state.receivedFiles.count + state.receivedTexts.count,
                 nearbyPeersCount: state.bonjourBrowser.peers.count
             )
+        }
+        .fullScreenCover(isPresented: $showScanner) {
+            QRScannerView { scanned in
+                state.pairFromQR(scanned)
+            }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: state.statusBanner?.text)
         .onChange(of: state.statusBanner?.text) { _, newValue in
@@ -60,18 +67,19 @@ public struct ContentView: View {
     @ViewBuilder
     private var activeScreen: some View {
         switch selectedTab {
-        case .transfer:
-            TransferScreen()
-        case .receive:
-            ReceiveScreen()
+        case .send:
+            SendScreen(onOpenScanner: { showScanner = true })
+        case .inbox:
+            InboxScreen()
         case .devices:
-            DevicesScreen(onUseDevice: {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                    selectedTab = .transfer
+            DevicesScreen(
+                onOpenScanner: { showScanner = true },
+                onSelectPC: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        selectedTab = .send
+                    }
                 }
-            })
-        case .security:
-            SecurityScreen()
+            )
         }
     }
 }
@@ -119,21 +127,13 @@ private struct SiroccoTopHeader: View {
 
     @ViewBuilder
     private var statusBadgeButton: some View {
-        if state.isListenerActive {
-            Button {
-                SiroccoHaptics.light()
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                    selectedTab = .receive
-                }
-            } label: {
-                SiroccoStatusPill(
-                    title: "Порт \(state.listenerPort)",
-                    color: SiroccoPalette.success,
-                    isPulsing: true
-                )
-            }
-            .buttonStyle(.plain)
-        } else if !state.bonjourBrowser.peers.isEmpty {
+        if state.isPairing {
+            SiroccoStatusPill(
+                title: "Подключение…",
+                color: SiroccoPalette.gold,
+                isPulsing: true
+            )
+        } else if let pcName = state.primaryDeviceName {
             Button {
                 SiroccoHaptics.light()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -141,34 +141,66 @@ private struct SiroccoTopHeader: View {
                 }
             } label: {
                 SiroccoStatusPill(
-                    title: "\(state.bonjourBrowser.peers.count) в Wi-Fi",
+                    title: pcName,
+                    color: SiroccoPalette.success,
+                    isPulsing: false
+                )
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                SiroccoHaptics.light()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                    selectedTab = .devices
+                }
+            } label: {
+                SiroccoStatusPill(
+                    title: "Не подключено",
                     color: SiroccoPalette.gold,
                     isPulsing: true
                 )
             }
             .buttonStyle(.plain)
-        } else {
-            SiroccoStatusPill(
-                title: "E2EE v1",
-                color: SiroccoPalette.textSecondary,
-                isPulsing: false
-            )
         }
     }
 }
 
-// MARK: - Transfer Tab
+// MARK: - Media Transferable Helper
 
-private struct TransferScreen: View {
+private struct PickedMediaFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .item) { received in
+            let originalName = received.file.lastPathComponent
+            let cleanName = originalName.isEmpty
+                ? "iphone_media_\(Int(Date().timeIntervalSince1970)).bin"
+                : originalName
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(cleanName)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
+        }
+    }
+}
+
+// MARK: - Tab 1: Send Screen
+
+private struct SendScreen: View {
     @EnvironmentObject private var state: AppState
+    let onOpenScanner: () -> Void
+
     @State private var textDraft = ""
     @State private var showFileImporter = false
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var isPreparingMedia = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                targetCard
+                connectionCard
                 filesCard
                 textCard
             }
@@ -189,141 +221,104 @@ private struct TransferScreen: View {
         }
     }
 
-    private var targetCard: some View {
-        SiroccoCard(
-            title: "Подключение к ПК",
-            subtitle: "Выберите узел Bonjour (_drop._tcp) или введите IP:порт"
-        ) {
-            if !state.bonjourBrowser.peers.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(state.bonjourBrowser.peers) { peer in
-                            bonjourPeerChip(peer)
-                        }
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(SiroccoPalette.gold.opacity(0.8))
-                        .frame(width: 7, height: 7)
-                    Text("Поиск ПК в Wi-Fi (_drop._tcp)…")
-                        .font(.system(size: 12))
-                        .foregroundStyle(SiroccoPalette.textSecondary)
-                    Spacer()
-                    Button {
-                        SiroccoHaptics.light()
-                        state.restartDiscovery()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(SiroccoPalette.gold)
-                            .padding(6)
-                            .background(SiroccoPalette.bgInput)
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(SiroccoPalette.bgInput.opacity(0.7))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-
-            HStack(spacing: 8) {
-                SiroccoInputField(
-                    placeholder: "IP-адрес ПК",
-                    text: $state.targetHost,
-                    keyboard: .numbersAndPunctuation
-                )
-                .onChange(of: state.targetHost) { _, _ in
-                    state.selectedBonjourPeer = nil
+    @ViewBuilder
+    private var connectionCard: some View {
+        if state.trustedDevices.isEmpty {
+            SiroccoCard(
+                title: "Подключите компьютер",
+                subtitle: "Обычный сканер QR-кода — настройка займёт 5 секунд",
+                isHighlighted: true
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    stepRow(num: "1", text: "Откройте LAN Bridge на компьютере (Windows)")
+                    stepRow(num: "2", text: "Отсканируйте QR-код с экрана ПК")
                 }
 
-                SiroccoInputField(
-                    placeholder: "Порт",
-                    text: $state.targetPortText,
-                    keyboard: .numberPad
-                )
-                .frame(width: 82)
-            }
-
-            HStack(spacing: 10) {
                 Button {
                     SiroccoHaptics.light()
-                    state.sendPing()
+                    onOpenScanner()
                 } label: {
-                    Label("Ping", systemImage: "wave.3.right")
+                    Label("Сканировать QR на ПК", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(SiroccoSecondaryButtonStyle())
-                .disabled(state.isBusy)
+                .buttonStyle(SiroccoPrimaryButtonStyle())
+            }
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(SiroccoPalette.success.opacity(0.14))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(SiroccoPalette.success)
+                }
 
-                if let rtt = state.lastPingRTT {
-                    HStack(spacing: 4) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10))
-                        Text(rtt)
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(SiroccoPalette.gold)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(SiroccoPalette.gold.opacity(0.12))
-                    .overlay(Capsule().stroke(SiroccoPalette.gold.opacity(0.35), lineWidth: 1))
-                    .clipShape(Capsule())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(state.primaryDeviceName ?? "Компьютер")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(SiroccoPalette.textPrimary)
+
+                    let subtitle = state.selectedBonjourPeer != nil
+                        ? "Найден рядом в Wi-Fi"
+                        : (state.targetHost.isEmpty ? "Укажите адрес во вкладке «Устройства»" : "Wi-Fi • \(state.targetHost):\(state.targetPortText)")
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SiroccoPalette.textSecondary)
                 }
 
                 Spacer()
 
-                Text("Доверено: \(state.trustedDevices.count)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SiroccoPalette.textSecondary)
+                Button {
+                    SiroccoHaptics.light()
+                    onOpenScanner()
+                } label: {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(SiroccoPalette.gold)
+                        .frame(width: 36, height: 36)
+                        .background(SiroccoPalette.bgInput)
+                        .overlay(Circle().stroke(SiroccoPalette.borderInput, lineWidth: 1))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
             }
+            .padding(14)
+            .background(
+                LinearGradient(
+                    colors: [SiroccoPalette.bgCardTop, SiroccoPalette.bgCardBottom],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .overlay(shape.stroke(SiroccoPalette.borderSubtle, lineWidth: 1))
+            .clipShape(shape)
         }
     }
 
-    private func bonjourPeerChip(_ peer: DiscoveredBonjourPeer) -> some View {
-        let isSelected = state.selectedBonjourPeer?.id == peer.id
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return Button {
-            SiroccoHaptics.light()
-            state.selectBonjourPeer(peer)
-        } label: {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isSelected ? SiroccoPalette.textOnGold : SiroccoPalette.success)
-                    .frame(width: 7, height: 7)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(peer.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    Text(peer.fingerprint)
-                        .font(.system(size: 10).monospaced())
-                        .opacity(0.8)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(isSelected ? SiroccoPalette.gold : SiroccoPalette.bgInput)
-            .foregroundStyle(isSelected ? SiroccoPalette.textOnGold : SiroccoPalette.textPrimary)
-            .overlay(
-                shape.stroke(
-                    isSelected ? SiroccoPalette.goldBright : SiroccoPalette.borderInput,
-                    lineWidth: 1
-                )
-            )
-            .clipShape(shape)
+    private func stepRow(num: String, text: String) -> some View {
+        HStack(spacing: 10) {
+            Text(num)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(SiroccoPalette.textOnGold)
+                .frame(width: 20, height: 20)
+                .background(SiroccoPalette.gold)
+                .clipShape(Circle())
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(SiroccoPalette.textPrimary)
         }
-        .buttonStyle(.plain)
     }
 
     private var filesCard: some View {
         SiroccoCard(
-            title: "Файлы и медиа",
-            subtitle: "Чанки с проверкой SHA-256 и докачкой"
+            title: "Отправить на ПК",
+            subtitle: "Любые файлы, фото и видео напрямую по Wi-Fi"
         ) {
-            if let frac = state.progressFraction {
+            if isPreparingMedia {
+                SiroccoProgressBanner(fraction: 0.12, detail: "Подготовка фото/видео из медиатеки…")
+            } else if let frac = state.progressFraction {
                 SiroccoProgressBanner(fraction: frac, detail: state.progressDetail)
             }
 
@@ -337,22 +332,22 @@ private struct TransferScreen: View {
                         ZStack {
                             Circle()
                                 .fill(SiroccoPalette.textOnGold.opacity(0.14))
-                                .frame(width: 40, height: 40)
+                                .frame(width: 42, height: 42)
                             Image(systemName: "doc.badge.arrow.up.fill")
-                                .font(.system(size: 18, weight: .semibold))
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(SiroccoPalette.textOnGold)
                         }
                         VStack(spacing: 2) {
                             Text("Выбрать файл")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundStyle(SiroccoPalette.textOnGold)
-                            Text("Файлы iOS")
+                            Text("Файлы iPhone")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(SiroccoPalette.textOnGold.opacity(0.72))
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 104)
+                    .frame(height: 110)
                     .background(
                         LinearGradient(
                             colors: [SiroccoPalette.goldBright, SiroccoPalette.gold],
@@ -364,8 +359,8 @@ private struct TransferScreen: View {
                     .shadow(color: SiroccoPalette.gold.opacity(0.22), radius: 10, x: 0, y: 4)
                 }
                 .buttonStyle(.plain)
-                .disabled(state.isBusy)
-                .opacity(state.isBusy ? 0.5 : 1)
+                .disabled(state.isBusy || isPreparingMedia)
+                .opacity((state.isBusy || isPreparingMedia) ? 0.5 : 1)
 
                 PhotosPicker(selection: $selectedPhotoItem, matching: .any(of: [.images, .videos])) {
                     let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -373,50 +368,37 @@ private struct TransferScreen: View {
                         ZStack {
                             Circle()
                                 .fill(SiroccoPalette.gold.opacity(0.14))
-                                .frame(width: 40, height: 40)
+                                .frame(width: 42, height: 42)
                             Image(systemName: "photo.on.rectangle.angled")
-                                .font(.system(size: 18, weight: .semibold))
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(SiroccoPalette.gold)
                         }
                         VStack(spacing: 2) {
                             Text("Фото / Видео")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(SiroccoPalette.textPrimary)
-                            Text("Медиатека")
+                            Text("Галерея")
                                 .font(.system(size: 11))
                                 .foregroundStyle(SiroccoPalette.textSecondary)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 104)
+                    .frame(height: 110)
                     .background(SiroccoPalette.bgInput)
                     .overlay(shape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
                     .clipShape(shape)
                 }
                 .buttonStyle(.plain)
-                .disabled(state.isBusy)
-                .opacity(state.isBusy ? 0.5 : 1)
+                .disabled(state.isBusy || isPreparingMedia)
+                .opacity((state.isBusy || isPreparingMedia) ? 0.5 : 1)
             }
-
-            SiroccoSlider(
-                title: "Размер чанка",
-                value: $state.chunkSizeKB,
-                range: 64...1024,
-                step: 64,
-                valueFormatter: { "\(Int($0)) КБ" }
-            )
-
-            SiroccoCheckboxRow(
-                title: "Не выключать экран при передаче",
-                isChecked: $state.keepScreenAwake
-            )
         }
     }
 
     private var textCard: some View {
         SiroccoCard(
-            title: "Текст и буфер",
-            subtitle: "Отправка заметки или содержимого буфера обмена"
+            title: "Быстрый текст",
+            subtitle: "Ссылки, пароли и заметки"
         ) {
             let editorShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             ZStack(alignment: .topLeading) {
@@ -424,11 +406,11 @@ private struct TransferScreen: View {
                     .scrollContentBackground(.hidden)
                     .font(.system(size: 14))
                     .foregroundStyle(SiroccoPalette.textPrimary)
-                    .frame(minHeight: 88, maxHeight: 150)
+                    .frame(minHeight: 84, maxHeight: 140)
                     .padding(10)
 
                 if textDraft.isEmpty {
-                    Text("Введите текст, ссылку или заметку…")
+                    Text("Введите текст или вставьте из буфера…")
                         .font(.system(size: 14))
                         .foregroundStyle(SiroccoPalette.textSecondary.opacity(0.75))
                         .padding(.horizontal, 15)
@@ -453,20 +435,6 @@ private struct TransferScreen: View {
                 }
                 .buttonStyle(SiroccoSecondaryButtonStyle())
 
-                Button {
-                    SiroccoHaptics.light()
-                    if let clip = UIPasteboard.general.string,
-                       !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        state.sendText(clip) {}
-                    } else {
-                        state.showBanner(ok: false, text: "Буфер обмена пуст")
-                    }
-                } label: {
-                    Label("Буфер", systemImage: "bolt.horizontal.fill")
-                }
-                .buttonStyle(SiroccoSecondaryButtonStyle())
-                .disabled(state.isBusy)
-
                 Spacer()
 
                 Button {
@@ -482,64 +450,73 @@ private struct TransferScreen: View {
                 .buttonStyle(SiroccoPrimaryButtonStyle())
                 .disabled(state.isBusy)
             }
-
-            SiroccoCheckboxRow(
-                title: "Очищать поле после отправки",
-                isChecked: $state.clearTextAfterSend
-            )
         }
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
-        if case .success(let urls) = result, let url = urls.first {
-            guard url.startAccessingSecurityScopedResource() else { return }
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
             let tempCopy = FileManager.default.temporaryDirectory
                 .appendingPathComponent(url.lastPathComponent)
             try? FileManager.default.removeItem(at: tempCopy)
             do {
                 try FileManager.default.copyItem(at: url, to: tempCopy)
-                url.stopAccessingSecurityScopedResource()
                 state.sendFile(url: tempCopy, deleteTempAfter: true)
             } catch {
-                url.stopAccessingSecurityScopedResource()
-                state.showBanner(ok: false, text: error.localizedDescription)
+                state.showBanner(ok: false, text: "Не удалось прочитать файл: \(error.localizedDescription)")
             }
+        case .failure(let error):
+            state.showBanner(ok: false, text: error.localizedDescription)
         }
     }
 
     private func handlePhotoSelection(_ item: PhotosPickerItem?) {
         guard let item else { return }
+        isPreparingMedia = true
         Task {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "bin"
-                let name = "iphone_media_\(Int(Date().timeIntervalSince1970)).\(ext)"
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-                try? data.write(to: tempURL)
-                await MainActor.run {
-                    state.sendFile(url: tempURL, deleteTempAfter: true)
-                    selectedPhotoItem = nil
+            do {
+                if let picked = try await item.loadTransferable(type: PickedMediaFile.self) {
+                    await MainActor.run {
+                        self.isPreparingMedia = false
+                        self.selectedPhotoItem = nil
+                        self.state.sendFile(url: picked.url, deleteTempAfter: true)
+                    }
+                } else {
+                    await MainActor.run {
+                        self.isPreparingMedia = false
+                        self.selectedPhotoItem = nil
+                        self.state.showBanner(ok: false, text: "Не удалось загрузить выбранное фото или видео")
+                    }
                 }
-            } else {
+            } catch {
                 await MainActor.run {
-                    selectedPhotoItem = nil
+                    self.isPreparingMedia = false
+                    self.selectedPhotoItem = nil
+                    self.state.showBanner(ok: false, text: "Ошибка медиатеки: \(error.localizedDescription)")
                 }
             }
         }
     }
 }
 
-// MARK: - Receive Tab
+// MARK: - Tab 2: Inbox Screen
 
-private struct ReceiveScreen: View {
+private struct InboxScreen: View {
     @EnvironmentObject private var state: AppState
-    @State private var radarPulse = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                listenerCard
-                incomingTextsCard
+                receiverStatusCard
                 receivedFilesCard
+                incomingTextsCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -547,17 +524,19 @@ private struct ReceiveScreen: View {
         }
     }
 
-    private var listenerCard: some View {
+    private var receiverStatusCard: some View {
         SiroccoCard(
-            title: "Сервер приёма",
-            subtitle: "Публикация в Wi-Fi через Bonjour (_drop._tcp)",
+            title: "Приём с компьютера",
+            subtitle: state.isListenerActive
+                ? "iPhone готов принимать файлы и ссылки по Wi-Fi"
+                : "Приём на паузе — включите, чтобы получать файлы",
             isHighlighted: state.isListenerActive,
             accessory: {
                 SiroccoToggle(
                     isOn: Binding(
                         get: { state.isListenerActive },
-                        set: { newValue in
-                            if newValue {
+                        set: { on in
+                            if on {
                                 state.startListener()
                             } else {
                                 state.stopListener()
@@ -567,127 +546,21 @@ private struct ReceiveScreen: View {
                 )
             }
         ) {
-            let statusShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-            HStack(spacing: 14) {
-                ZStack {
-                    if state.isListenerActive {
-                        Circle()
-                            .stroke(SiroccoPalette.success.opacity(0.35), lineWidth: 1.5)
-                            .frame(width: 48, height: 48)
-                            .scaleEffect(radarPulse ? 1.35 : 0.9)
-                            .opacity(radarPulse ? 0.0 : 0.9)
-                            .onAppear {
-                                withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
-                                    radarPulse = true
-                                }
-                            }
-                    }
-
+            if let frac = state.progressFraction {
+                SiroccoProgressBanner(fraction: frac, detail: state.progressDetail)
+            } else {
+                HStack(spacing: 10) {
                     Circle()
-                        .fill(
-                            state.isListenerActive
-                                ? SiroccoPalette.success.opacity(0.14)
-                                : SiroccoPalette.bgInput
-                        )
-                        .frame(width: 44, height: 44)
-
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(
-                            state.isListenerActive ? SiroccoPalette.success : SiroccoPalette.textSecondary
-                        )
-                }
-                .onChange(of: state.isListenerActive) { _, active in
-                    radarPulse = false
-                    if active {
-                        withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
-                            radarPulse = true
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
+                        .fill(state.isListenerActive ? SiroccoPalette.success : SiroccoPalette.textSecondary)
+                        .frame(width: 8, height: 8)
                     Text(
                         state.isListenerActive
-                            ? "Ожидание подключений"
-                            : "Сервер остановлен"
-                    )
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(SiroccoPalette.textPrimary)
-
-                    Text(
-                        state.isListenerActive
-                            ? "TCP :\(state.listenerPort) • виден на ПК в сети Wi-Fi"
-                            : "Включите тумблер для приёма файлов и текста с ПК"
+                            ? "Открыт и виден компьютеру в Wi-Fi (порт \(state.listenerPort))"
+                            : "Нажмите тумблер справа, чтобы ПК мог отправлять сюда файлы"
                     )
                     .font(.system(size: 12))
                     .foregroundStyle(SiroccoPalette.textSecondary)
-                }
-
-                Spacer()
-            }
-            .padding(12)
-            .background(SiroccoPalette.bgInput.opacity(0.75))
-            .overlay(
-                statusShape.stroke(
-                    state.isListenerActive ? SiroccoPalette.success.opacity(0.32) : SiroccoPalette.borderInput,
-                    lineWidth: 1
-                )
-            )
-            .clipShape(statusShape)
-
-            if let frac = state.progressFraction {
-                SiroccoProgressBanner(fraction: frac, detail: state.progressDetail)
-            }
-        }
-    }
-
-    private var incomingTextsCard: some View {
-        SiroccoCard(
-            title: "Входящий текст",
-            subtitle: "Сообщения с ПК"
-        ) {
-            if state.receivedTexts.isEmpty {
-                emptyPlaceholder(
-                    icon: "text.bubble",
-                    text: "Входящих сообщений пока нет"
-                )
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(state.receivedTexts) { item in
-                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("\(item.time) • \(item.peerFingerprint)")
-                                    .font(.system(size: 11, weight: .medium).monospaced())
-                                    .foregroundStyle(SiroccoPalette.textSecondary)
-                                Spacer()
-                                Button {
-                                    SiroccoHaptics.light()
-                                    UIPasteboard.general.string = item.text
-                                    state.showBanner(ok: true, text: "Скопировано в буфер")
-                                } label: {
-                                    Label("Копировать", systemImage: "doc.on.doc")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(SiroccoPalette.gold)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(SiroccoPalette.gold.opacity(0.12))
-                                        .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Text(item.text)
-                                .font(.system(size: 14))
-                                .foregroundStyle(SiroccoPalette.textPrimary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(12)
-                        .background(SiroccoPalette.bgInput)
-                        .overlay(shape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
-                        .clipShape(shape)
-                    }
+                    Spacer()
                 }
             }
         }
@@ -695,13 +568,13 @@ private struct ReceiveScreen: View {
 
     private var receivedFilesCard: some View {
         SiroccoCard(
-            title: "Принятые файлы",
-            subtitle: "Сохраняются в «Файлы → LAN Bridge»"
+            title: "Полученные файлы",
+            subtitle: "Нажмите «Сохранить», чтобы открыть или экспортировать"
         ) {
             if state.receivedFiles.isEmpty {
                 emptyPlaceholder(
                     icon: "tray.and.arrow.down",
-                    text: "Принятых файлов пока нет"
+                    text: "Файлов пока нет. Отправьте файл с ПК — он появится здесь."
                 )
             } else {
                 VStack(spacing: 10) {
@@ -722,35 +595,78 @@ private struct ReceiveScreen: View {
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(SiroccoPalette.textPrimary)
                                     .lineLimit(1)
-
-                                HStack(spacing: 6) {
-                                    Text("\(file.time) • \(AppState.formatBytes(file.size))")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(SiroccoPalette.textSecondary)
-
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "checkmark.shield.fill")
-                                            .font(.system(size: 9))
-                                        Text(file.sha256Short)
-                                            .font(.system(size: 10).monospaced())
-                                    }
-                                    .foregroundStyle(SiroccoPalette.success)
-                                }
+                                Text("\(file.time) • \(AppState.formatBytes(file.size))")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(SiroccoPalette.textSecondary)
                             }
 
                             Spacer(minLength: 4)
 
                             ShareLink(item: file.url) {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(SiroccoPalette.gold)
-                                    .frame(width: 34, height: 34)
-                                    .background(SiroccoPalette.bgCardTop)
-                                    .overlay(Circle().stroke(SiroccoPalette.borderInput, lineWidth: 1))
-                                    .clipShape(Circle())
+                                HStack(spacing: 4) {
+                                    Image(systemName: "square.and.arrow.up")
+                                    Text("Сохранить")
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SiroccoPalette.textOnGold)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(SiroccoPalette.gold)
+                                .clipShape(Capsule())
                             }
                         }
                         .padding(11)
+                        .background(SiroccoPalette.bgInput)
+                        .overlay(shape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
+                        .clipShape(shape)
+                    }
+                }
+            }
+        }
+    }
+
+    private var incomingTextsCard: some View {
+        SiroccoCard(
+            title: "Сообщения с ПК",
+            subtitle: "Нажмите «Копировать» для быстрого переноса в буфер"
+        ) {
+            if state.receivedTexts.isEmpty {
+                emptyPlaceholder(
+                    icon: "text.bubble",
+                    text: "Входящих сообщений пока нет"
+                )
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(state.receivedTexts) { item in
+                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(item.time)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(SiroccoPalette.textSecondary)
+                                Spacer()
+                                Button {
+                                    SiroccoHaptics.light()
+                                    UIPasteboard.general.string = item.text
+                                    state.showBanner(ok: true, text: "Скопировано в буфер")
+                                } label: {
+                                    Label("Копировать", systemImage: "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(SiroccoPalette.gold)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(SiroccoPalette.gold.opacity(0.12))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Text(item.text)
+                                .font(.system(size: 14))
+                                .foregroundStyle(SiroccoPalette.textPrimary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(12)
                         .background(SiroccoPalette.bgInput)
                         .overlay(shape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
                         .clipShape(shape)
@@ -779,38 +695,34 @@ private struct ReceiveScreen: View {
     }
 }
 
-// MARK: - Devices Tab
+// MARK: - Tab 3: Devices & Advanced Settings Screen
 
 private struct DevicesScreen: View {
     @EnvironmentObject private var state: AppState
-    let onUseDevice: () -> Void
+    let onOpenScanner: () -> Void
+    let onSelectPC: () -> Void
 
-    @State private var showScanner = false
-    @State private var showManualForm = false
+    @State private var showAdvanced = false
     @State private var manualName = ""
     @State private var manualInput = ""
     @State private var deviceToDelete: TrustedDevice?
+    @State private var confirmRegenerate = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 cameraPairingCard
-                bonjourRadarCard
                 trustedDevicesCard
-                manualPairingCard
+                bonjourRadarCard
+                advancedCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
             .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.interactively)
-        .fullScreenCover(isPresented: $showScanner) {
-            QRScannerView { scanned in
-                state.addPairedInput(scanned)
-            }
-        }
         .alert(
-            "Удалить устройство?",
+            "Удалить компьютер?",
             isPresented: Binding(
                 get: { deviceToDelete != nil },
                 set: { if !$0 { deviceToDelete = nil } }
@@ -827,118 +739,44 @@ private struct DevicesScreen: View {
                 deviceToDelete = nil
             }
         } message: { dev in
-            Text("Ключ устройства «\(dev.name)» (\(dev.fingerprintHex)) будет удалён из Keychain.")
+            Text("Компьютер «\(dev.name)» будет удалён из доверенных на этом iPhone.")
+        }
+        .alert("Перевыпустить ключ?", isPresented: $confirmRegenerate) {
+            Button("Перевыпустить", role: .destructive) {
+                state.regenerateIdentity()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("После перевыпуска нужно заново отсканировать QR-код на ПК.")
         }
     }
 
     private var cameraPairingCard: some View {
         SiroccoCard(
-            title: "Сопряжение с ПК камерой",
-            subtitle: "Быстрый обмен ключом Ed25519 по QR-коду",
+            title: "Подключить по QR-коду",
+            subtitle: "Отсканируйте QR на экране Windows — подключение сработает в обе стороны",
             isHighlighted: true
         ) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(SiroccoPalette.gold.opacity(0.14))
-                        .frame(width: 46, height: 46)
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(SiroccoPalette.gold)
-                }
-
-                Text("Откройте QR-код в LAN Bridge на Windows — IP, порт и публичный ключ добавятся автоматически.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(SiroccoPalette.textSecondary)
-            }
-
             Button {
                 SiroccoHaptics.light()
-                showScanner = true
+                onOpenScanner()
             } label: {
-                Label("Сканировать QR-код ПК", systemImage: "camera.fill")
+                Label("Сканировать QR на ПК", systemImage: "qrcode.viewfinder")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(SiroccoPrimaryButtonStyle())
         }
     }
 
-    private var bonjourRadarCard: some View {
-        SiroccoCard(
-            title: "Найдены в Wi-Fi (_drop._tcp)",
-            subtitle: "Автообнаружение Bonjour рядом",
-            accessory: {
-                Button {
-                    SiroccoHaptics.light()
-                    state.restartDiscovery()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(SiroccoPalette.gold)
-                        .frame(width: 30, height: 30)
-                        .background(SiroccoPalette.bgInput)
-                        .overlay(Circle().stroke(SiroccoPalette.borderInput, lineWidth: 1))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-            }
-        ) {
-            if state.bonjourBrowser.peers.isEmpty {
-                emptyPlaceholder(
-                    icon: "wifi",
-                    text: "Устройства рядом не найдены. Убедитесь, что ПК и iPhone в одной сети Wi-Fi."
-                )
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(state.bonjourBrowser.peers) { peer in
-                        let isSelected = state.selectedBonjourPeer?.id == peer.id
-                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(SiroccoPalette.success)
-                                .frame(width: 8, height: 8)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(peer.name)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(SiroccoPalette.textPrimary)
-                                Text("fp: \(peer.fingerprint)")
-                                    .font(.system(size: 11).monospaced())
-                                    .foregroundStyle(SiroccoPalette.textSecondary)
-                            }
-
-                            Spacer()
-
-                            Button(isSelected ? "Выбран" : "Выбрать") {
-                                SiroccoHaptics.light()
-                                state.selectBonjourPeer(peer)
-                            }
-                            .buttonStyle(SiroccoSecondaryButtonStyle(isSelected: isSelected))
-                        }
-                        .padding(11)
-                        .background(SiroccoPalette.bgInput)
-                        .overlay(
-                            shape.stroke(
-                                isSelected ? SiroccoPalette.gold.opacity(0.6) : SiroccoPalette.borderInput,
-                                lineWidth: 1
-                            )
-                        )
-                        .clipShape(shape)
-                    }
-                }
-            }
-        }
-    }
-
     private var trustedDevicesCard: some View {
         SiroccoCard(
-            title: "Доверенные устройства",
-            subtitle: "Ключи хранятся в iOS Keychain"
+            title: "Подключённые компьютеры",
+            subtitle: "Нажмите на ПК, чтобы отправлять на него файлы"
         ) {
             if state.trustedDevices.isEmpty {
                 emptyPlaceholder(
                     icon: "laptopcomputer.and.iphone",
-                    text: "Пока нет сопряжённых ПК"
+                    text: "Пока нет подключённых компьютеров"
                 )
             } else {
                 VStack(spacing: 8) {
@@ -954,25 +792,14 @@ private struct DevicesScreen: View {
                                     .foregroundStyle(SiroccoPalette.gold)
                             }
 
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(dev.name)
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(SiroccoPalette.textPrimary)
-
-                                HStack(spacing: 6) {
-                                    if let h = dev.lastHost, !h.isEmpty {
-                                        Text("\(h):\(dev.lastPort ?? 7878)")
-                                            .font(.system(size: 10, weight: .medium).monospaced())
-                                            .foregroundStyle(SiroccoPalette.gold)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(SiroccoPalette.gold.opacity(0.12))
-                                            .clipShape(Capsule())
-                                    }
-                                    Text("fp: \(dev.fingerprintHex)")
-                                        .font(.system(size: 11).monospaced())
+                                if let h = dev.lastHost, !h.isEmpty {
+                                    Text("\(h):\(dev.lastPort ?? 7878)")
+                                        .font(.system(size: 11.5))
                                         .foregroundStyle(SiroccoPalette.textSecondary)
-                                        .lineLimit(1)
                                 }
                             }
 
@@ -981,7 +808,7 @@ private struct DevicesScreen: View {
                             Button("Выбрать") {
                                 SiroccoHaptics.light()
                                 state.selectTrustedDevice(dev)
-                                onUseDevice()
+                                onSelectPC()
                             }
                             .buttonStyle(SiroccoSecondaryButtonStyle())
 
@@ -1008,21 +835,84 @@ private struct DevicesScreen: View {
         }
     }
 
-    private var manualPairingCard: some View {
+    private var bonjourRadarCard: some View {
         SiroccoCard(
-            title: "Добавить вручную",
-            subtitle: "URI lanbridge://pair?... или 64-символьный hex",
+            title: "Найдены рядом в Wi-Fi",
+            subtitle: "Автоматический поиск устройств рядом",
+            accessory: {
+                Button {
+                    SiroccoHaptics.light()
+                    state.restartDiscovery()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SiroccoPalette.gold)
+                        .frame(width: 30, height: 30)
+                        .background(SiroccoPalette.bgInput)
+                        .overlay(Circle().stroke(SiroccoPalette.borderInput, lineWidth: 1))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        ) {
+            if state.bonjourBrowser.peers.isEmpty {
+                emptyPlaceholder(
+                    icon: "wifi",
+                    text: "Убедитесь, что iPhone и ПК в одной сети Wi-Fi"
+                )
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(state.bonjourBrowser.peers) { peer in
+                        let isSelected = state.selectedBonjourPeer?.id == peer.id
+                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        HStack(spacing: 12) {
+                            Circle()
+                                .fill(SiroccoPalette.success)
+                                .frame(width: 8, height: 8)
+
+                            Text(peer.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(SiroccoPalette.textPrimary)
+
+                            Spacer()
+
+                            Button(isSelected ? "Выбран" : "Выбрать") {
+                                SiroccoHaptics.light()
+                                state.selectBonjourPeer(peer)
+                                onSelectPC()
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle(isSelected: isSelected))
+                        }
+                        .padding(11)
+                        .background(SiroccoPalette.bgInput)
+                        .overlay(
+                            shape.stroke(
+                                isSelected ? SiroccoPalette.gold.opacity(0.6) : SiroccoPalette.borderInput,
+                                lineWidth: 1
+                            )
+                        )
+                        .clipShape(shape)
+                    }
+                }
+            }
+        }
+    }
+
+    private var advancedCard: some View {
+        SiroccoCard(
+            title: "Дополнительно",
+            subtitle: "IP вручную, проверка связи, ключи и журнал",
             accessory: {
                 Button {
                     SiroccoHaptics.light()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                        showManualForm.toggle()
+                        showAdvanced.toggle()
                     }
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(SiroccoPalette.gold)
-                        .rotationEffect(.degrees(showManualForm ? 180 : 0))
+                        .rotationEffect(.degrees(showAdvanced ? 180 : 0))
                         .frame(width: 30, height: 30)
                         .background(SiroccoPalette.bgInput)
                         .clipShape(Circle())
@@ -1030,52 +920,15 @@ private struct DevicesScreen: View {
                 .buttonStyle(.plain)
             }
         ) {
-            if showManualForm {
-                VStack(spacing: 10) {
-                    SiroccoInputField(
-                        placeholder: "Имя устройства (необязательно)",
-                        text: $manualName
-                    )
-
-                    SiroccoInputField(
-                        placeholder: "URI или hex публичного ключа",
-                        text: $manualInput,
-                        disableAutocapitalization: true
-                    )
-
-                    HStack(spacing: 8) {
-                        Button {
-                            SiroccoHaptics.light()
-                            if let clip = UIPasteboard.general.string {
-                                manualInput = clip
-                            }
-                        } label: {
-                            Label("Вставить", systemImage: "doc.on.clipboard")
-                        }
-                        .buttonStyle(SiroccoSecondaryButtonStyle())
-
-                        Spacer()
-
-                        Button {
-                            SiroccoHaptics.light()
-                            state.addPairedInput(manualInput, customName: manualName)
-                            manualName = ""
-                            manualInput = ""
-                        } label: {
-                            Label("Добавить", systemImage: "plus")
-                        }
-                        .buttonStyle(SiroccoPrimaryButtonStyle())
-                    }
-                }
-            } else {
+            if !showAdvanced {
                 Button {
                     SiroccoHaptics.light()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                        showManualForm = true
+                        showAdvanced = true
                     }
                 } label: {
                     HStack {
-                        Text("Раскрыть форму ручного ввода")
+                        Text("Ручной ввод IP, настройки передачи и логи")
                             .font(.system(size: 13))
                             .foregroundStyle(SiroccoPalette.textSecondary)
                         Spacer()
@@ -1085,201 +938,178 @@ private struct DevicesScreen: View {
                     }
                 }
                 .buttonStyle(.plain)
-            }
-        }
-    }
-}
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Manual IP:port + Ping
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Адрес ПК вручную")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(SiroccoPalette.textPrimary)
 
-// MARK: - Security Tab
+                        HStack(spacing: 8) {
+                            SiroccoInputField(
+                                placeholder: "IP-адрес ПК",
+                                text: $state.targetHost,
+                                keyboard: .numbersAndPunctuation
+                            )
+                            .onChange(of: state.targetHost) { _, _ in
+                                state.selectedBonjourPeer = nil
+                            }
 
-private struct SecurityScreen: View {
-    @EnvironmentObject private var state: AppState
-    @State private var confirmRegenerate = false
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                identityCard
-                protocolSpecsCard
-                logsCard
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 24)
-        }
-        .alert("Перевыпустить ключ?", isPresented: $confirmRegenerate) {
-            Button("Перевыпустить", role: .destructive) {
-                state.regenerateIdentity()
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text("Старый публичный ключ Ed25519 перестанет быть доверенным на ПК. Нужно будет заново отсканировать QR.")
-        }
-    }
-
-    private var identityCard: some View {
-        SiroccoCard(
-            title: "Ключ этого iPhone",
-            subtitle: "Ed25519 (CryptoKit + Keychain)"
-        ) {
-            VStack(spacing: 14) {
-                QRCodeImageView(payload: state.localPairingURI)
-                    .frame(maxWidth: 204)
-
-                VStack(spacing: 6) {
-                    Text(state.deviceName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(SiroccoPalette.textPrimary)
-
-                    Button {
-                        SiroccoHaptics.light()
-                        UIPasteboard.general.string = state.identity.fingerprintHex
-                        state.showBanner(ok: true, text: "Отпечаток скопирован")
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("fp: \(state.identity.fingerprintHex)")
-                                .font(.system(size: 12, weight: .semibold).monospaced())
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11))
+                            SiroccoInputField(
+                                placeholder: "Порт",
+                                text: $state.targetPortText,
+                                keyboard: .numberPad
+                            )
+                            .frame(width: 82)
                         }
-                        .foregroundStyle(SiroccoPalette.gold)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(SiroccoPalette.gold.opacity(0.12))
-                        .overlay(Capsule().stroke(SiroccoPalette.gold.opacity(0.35), lineWidth: 1))
-                        .clipShape(Capsule())
+
+                        HStack(spacing: 10) {
+                            Button {
+                                SiroccoHaptics.light()
+                                state.sendPing()
+                            } label: {
+                                Label("Проверить связь (Ping)", systemImage: "wave.3.right")
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle())
+                            .disabled(state.isBusy)
+
+                            if let rtt = state.lastPingRTT {
+                                Text(rtt)
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(SiroccoPalette.gold)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                }
 
-                HStack(spacing: 10) {
-                    Button {
-                        SiroccoHaptics.light()
-                        UIPasteboard.general.string = state.localPairingURI
-                        state.showBanner(ok: true, text: "URI сопряжения скопирован")
-                    } label: {
-                        Label("URI", systemImage: "link")
-                            .frame(maxWidth: .infinity)
+                    Rectangle().fill(SiroccoPalette.borderSubtle).frame(height: 1)
+
+                    SiroccoSlider(
+                        title: "Размер чанка",
+                        value: $state.chunkSizeKB,
+                        range: 64...1024,
+                        step: 64,
+                        valueFormatter: { "\(Int($0)) КБ" }
+                    )
+
+                    SiroccoCheckboxRow(
+                        title: "Не выключать экран при передаче",
+                        isChecked: $state.keepScreenAwake
+                    )
+
+                    SiroccoCheckboxRow(
+                        title: "Очищать поле текста после отправки",
+                        isChecked: $state.clearTextAfterSend
+                    )
+
+                    Rectangle().fill(SiroccoPalette.borderSubtle).frame(height: 1)
+
+                    // Manual key paste
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Добавить устройство по ключу вручную")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(SiroccoPalette.textPrimary)
+
+                        SiroccoInputField(
+                            placeholder: "Имя устройства",
+                            text: $manualName
+                        )
+                        SiroccoInputField(
+                            placeholder: "lanbridge://pair?... или 64 hex",
+                            text: $manualInput,
+                            disableAutocapitalization: true
+                        )
+                        HStack(spacing: 8) {
+                            Button("Вставить") {
+                                if let clip = UIPasteboard.general.string {
+                                    manualInput = clip
+                                }
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle())
+
+                            Spacer()
+
+                            Button("Добавить") {
+                                state.addPairedInput(manualInput, customName: manualName)
+                                manualName = ""
+                                manualInput = ""
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle(isSelected: true))
+                        }
                     }
-                    .buttonStyle(SiroccoSecondaryButtonStyle())
 
-                    Button {
-                        SiroccoHaptics.light()
-                        UIPasteboard.general.string = state.identity.publicKeyBytes.hexString
-                        state.showBanner(ok: true, text: "Hex-ключ скопирован")
-                    } label: {
-                        Label("Hex", systemImage: "number")
-                            .frame(maxWidth: .infinity)
+                    Rectangle().fill(SiroccoPalette.borderSubtle).frame(height: 1)
+
+                    // Own QR / key + reset
+                    VStack(spacing: 10) {
+                        Text("QR-код и ключ этого iPhone")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(SiroccoPalette.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        QRCodeImageView(payload: state.localPairingURI)
+                            .frame(maxWidth: 180)
+
+                        HStack(spacing: 10) {
+                            Button("Копировать URI") {
+                                UIPasteboard.general.string = state.localPairingURI
+                                state.showBanner(ok: true, text: "URI скопирован")
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle())
+
+                            Button("Копировать Hex") {
+                                UIPasteboard.general.string = state.identity.publicKeyBytes.hexString
+                                state.showBanner(ok: true, text: "Hex-ключ скопирован")
+                            }
+                            .buttonStyle(SiroccoSecondaryButtonStyle())
+                        }
+
+                        Button("Перевыпустить ключ") {
+                            confirmRegenerate = true
+                        }
+                        .buttonStyle(SiroccoDangerButtonStyle())
                     }
-                    .buttonStyle(SiroccoSecondaryButtonStyle())
-                }
+                    .frame(maxWidth: .infinity)
 
-                Button {
-                    SiroccoHaptics.light()
-                    confirmRegenerate = true
-                } label: {
-                    Label("Перевыпустить ключ", systemImage: "arrow.triangle.2.circlepath")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(SiroccoDangerButtonStyle())
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
+                    Rectangle().fill(SiroccoPalette.borderSubtle).frame(height: 1)
 
-    private var protocolSpecsCard: some View {
-        SiroccoCard(
-            title: "Защита канала LBR1",
-            subtitle: "Сквозное шифрование без промежуточных серверов"
-        ) {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                specBadge(icon: "key.fill", title: "Рукопожатие", value: "X25519 + Ed25519")
-                specBadge(icon: "arrow.triangle.branch", title: "Вывод ключей", value: "HKDF-SHA256")
-                specBadge(icon: "lock.fill", title: "Шифр кадров", value: "ChaCha20-Poly1305")
-                specBadge(icon: "checkmark.seal.fill", title: "Целостность", value: "SHA-256 + Докачка")
-            }
-        }
-    }
-
-    private func specBadge(icon: String, title: String, value: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(SiroccoPalette.gold)
-                Text(title)
-                    .font(.system(size: 11))
-                    .foregroundStyle(SiroccoPalette.textSecondary)
-            }
-            Text(value)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(SiroccoPalette.textPrimary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(SiroccoPalette.bgInput)
-        .overlay(shape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
-        .clipShape(shape)
-    }
-
-    private var logsCard: some View {
-        SiroccoCard(
-            title: "Журнал событий",
-            subtitle: "Последние 30 записей",
-            accessory: {
-                HStack(spacing: 6) {
-                    Button {
-                        SiroccoHaptics.light()
-                        UIPasteboard.general.string = state.logs.joined(separator: "\n")
-                        state.showBanner(ok: true, text: "Журнал скопирован")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
+                    // Compact logs
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Журнал событий")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(SiroccoPalette.textPrimary)
+                            Spacer()
+                            Button("Копировать") {
+                                UIPasteboard.general.string = state.logs.joined(separator: "\n")
+                                state.showBanner(ok: true, text: "Журнал скопирован")
+                            }
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SiroccoPalette.gold)
-                            .frame(width: 28, height: 28)
-                            .background(SiroccoPalette.bgInput)
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
 
-                    Button {
-                        SiroccoHaptics.light()
-                        state.clearLogs()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .semibold))
+                            Button("Очистить") {
+                                state.clearLogs()
+                            }
+                            .font(.system(size: 12))
                             .foregroundStyle(SiroccoPalette.textSecondary)
-                            .frame(width: 28, height: 28)
-                            .background(SiroccoPalette.bgInput)
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        ) {
-            let consoleShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-            VStack(alignment: .leading, spacing: 5) {
-                if state.logs.isEmpty {
-                    Text("Записей пока нет")
-                        .font(.system(size: 12).monospaced())
-                        .foregroundStyle(SiroccoPalette.textSecondary)
-                } else {
-                    ForEach(Array(state.logs.suffix(30).reversed().enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 11).monospaced())
-                            .foregroundStyle(SiroccoPalette.textValue)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        }
+
+                        let consoleShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(state.logs.suffix(20).reversed().enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11).monospaced())
+                                    .foregroundStyle(SiroccoPalette.textValue)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(10)
+                        .background(SiroccoPalette.bgTerminal)
+                        .overlay(consoleShape.stroke(SiroccoPalette.borderSubtle, lineWidth: 1))
+                        .clipShape(consoleShape)
                     }
                 }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SiroccoPalette.bgTerminal)
-            .overlay(consoleShape.stroke(SiroccoPalette.borderSubtle, lineWidth: 1))
-            .clipShape(consoleShape)
         }
     }
 }
