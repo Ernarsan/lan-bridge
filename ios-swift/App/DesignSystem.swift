@@ -693,66 +693,8 @@ public struct SiroccoFloatingTabBar: View {
     public var body: some View {
         let barShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         HStack(spacing: 6) {
-            ForEach(SiroccoTabItem.allCases) { tab in
-                let isSelected = selection == tab
-                Button {
-                    SiroccoHaptics.light()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        selection = tab
-                    }
-                } label: {
-                    VStack(spacing: 4) {
-                        ZStack(alignment: .topTrailing) {
-                            ZStack {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .fill(SiroccoPalette.gold)
-                                        .matchedGeometryEffect(id: "ActiveTabHighlight", in: highlightNamespace)
-                                        .shadow(color: SiroccoPalette.gold.opacity(0.32), radius: 8, x: 0, y: 3)
-                                }
-                                Image(systemName: tab.symbol)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(isSelected ? SiroccoPalette.textOnGold : SiroccoPalette.textSecondary)
-                            }
-                            .frame(width: 48, height: 32)
-
-                            if tab == .inbox && inboxCount > 0 {
-                                Text("\(min(inboxCount, 99))")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(SiroccoPalette.textOnGold)
-                                    .padding(.horizontal, 4)
-                                    .frame(minWidth: 15, height: 15)
-                                    .background(SiroccoPalette.goldBright)
-                                    .clipShape(Capsule())
-                                    .overlay(Capsule().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
-                                    .offset(x: 4, y: -3)
-                            } else if tab == .inbox && isListenerActive {
-                                Circle()
-                                    .fill(SiroccoPalette.success)
-                                    .overlay(Circle().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
-                                    .frame(width: 9, height: 9)
-                                    .offset(x: 2, y: -2)
-                            } else if tab == .devices && nearbyPeersCount > 0 {
-                                Text("\(min(nearbyPeersCount, 9))")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(SiroccoPalette.textOnGold)
-                                    .frame(width: 15, height: 15)
-                                    .background(SiroccoPalette.goldBright)
-                                    .clipShape(Circle())
-                                    .overlay(Circle().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
-                                    .offset(x: 4, y: -3)
-                            }
-                        }
-
-                        Text(tab.title)
-                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? SiroccoPalette.gold : SiroccoPalette.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            ForEach(SiroccoTabItem.allCases, id: \.self) { tab in
+                tabButton(for: tab)
             }
         }
         .padding(.horizontal, 12)
@@ -763,5 +705,73 @@ public struct SiroccoFloatingTabBar: View {
         .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 8)
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private func tabButton(for tab: SiroccoTabItem) -> some View {
+        let isSelected = selection == tab
+        Button {
+            SiroccoHaptics.light()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                selection = tab
+            }
+        } label: {
+            VStack(spacing: 4) {
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(SiroccoPalette.gold)
+                                .matchedGeometryEffect(id: "ActiveTabHighlight", in: highlightNamespace)
+                                .shadow(color: SiroccoPalette.gold.opacity(0.32), radius: 8, x: 0, y: 3)
+                        }
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(isSelected ? SiroccoPalette.textOnGold : SiroccoPalette.textSecondary)
+                    }
+                    .frame(width: 48, height: 32)
+
+                    tabBadge(for: tab)
+                }
+
+                Text(tab.title)
+                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? SiroccoPalette.gold : SiroccoPalette.textSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func tabBadge(for tab: SiroccoTabItem) -> some View {
+        if tab == .inbox && inboxCount > 0 {
+            Text("\(min(inboxCount, 99))")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(SiroccoPalette.textOnGold)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 15, minHeight: 15)
+                .background(SiroccoPalette.goldBright)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
+                .offset(x: 4, y: -3)
+        } else if tab == .inbox && isListenerActive {
+            Circle()
+                .fill(SiroccoPalette.success)
+                .overlay(Circle().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
+                .frame(width: 9, height: 9)
+                .offset(x: 2, y: -2)
+        } else if tab == .devices && nearbyPeersCount > 0 {
+            Text("\(min(nearbyPeersCount, 9))")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(SiroccoPalette.textOnGold)
+                .frame(width: 15, height: 15)
+                .background(SiroccoPalette.goldBright)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(SiroccoPalette.bgChrome, lineWidth: 1.5))
+                .offset(x: 4, y: -3)
+        }
     }
 }
