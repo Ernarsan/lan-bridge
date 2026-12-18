@@ -447,4 +447,15 @@ final class LANBridgeVectorTests: XCTestCase {
         XCTAssertEqual(pc.messages.map(\.id), ["m3", "m2"])
         XCTAssertNil(ChatProtocol.decodeEnvelope("просто текст"))
     }
+
+    func testSilentKeepAliveWavHeaderAndSilence() {
+        let wav = BackgroundKeepAlive.makeSilentWavData(durationSeconds: 1, sampleRate: 8000)
+        XCTAssertEqual(wav.count, 44 + 16000)
+        XCTAssertEqual(String(data: wav.subdata(in: 0..<4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(data: wav.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+        XCTAssertEqual(String(data: wav.subdata(in: 12..<16), encoding: .ascii), "fmt ")
+        XCTAssertEqual(String(data: wav.subdata(in: 36..<40), encoding: .ascii), "data")
+        let samples = wav.subdata(in: 44..<wav.count)
+        XCTAssertTrue(samples.allSatisfy { $0 == 0 })
+    }
 }

@@ -86,6 +86,91 @@ pub fn app_data_dir() -> PathBuf {
     }
 }
 
+/// Returns the standard Windows Startup folder `.lnk` path (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LAN Bridge.lnk`).
+pub fn autostart_shortcut_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|a| {
+            PathBuf::from(a)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+                .join("LAN Bridge.lnk")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns whether the Windows Startup shortcut is currently present.
+pub fn is_autostart_enabled() -> bool {
+    autostart_shortcut_path().is_some_and(|p| p.is_file())
+}
+
+/// Creates or removes the Windows Startup folder shortcut without modifying the registry.
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let lnk_path = autostart_shortcut_path()
+            .ok_or_else(|| "Не найден каталог автозапуска (APPDATA)".to_owned())?;
+
+        if !enabled {
+            if lnk_path.exists() {
+                fs::remove_file(&lnk_path)
+                    .map_err(|e| format!("Не удалось удалить ярлык автозапуска: {e}"))?;
+            }
+            return Ok(());
+        }
+
+        let raw_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
+        let raw_str = raw_exe.to_string_lossy();
+        let exe_path = PathBuf::from(raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str));
+        let work_dir = exe_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не удалось создать папку автозапуска: {e}"))?;
+        }
+
+        let status = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:LB_LNK_PATH); $s.TargetPath = $env:LB_EXE_PATH; $s.WorkingDirectory = $env:LB_WORK_DIR; $s.Description = 'LAN Bridge'; $s.Save()",
+            ])
+            .env("LB_LNK_PATH", &lnk_path)
+            .env("LB_EXE_PATH", &exe_path)
+            .env("LB_WORK_DIR", &work_dir)
+            .status()
+            .map_err(|e| format!("Не удалось запустить PowerShell для ярлыка: {e}"))?;
+
+        if !status.success() || !lnk_path.is_file() {
+            return Err("Не удалось создать ярлык автозапуска".to_owned());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Автозапуск поддерживается только на Windows".to_owned())
+    }
+}
+
 /// Loads `identity.key` from `dir`, or generates and persists a new Ed25519 key pair on first run.
 pub fn load_or_create_identity(dir: &Path) -> Result<IdentityKeyPair, CryptoError> {
     fs::create_dir_all(dir)?;
@@ -393,5 +478,20 @@ mod tests {
 
         assert!(parse_pairing_input("not-a-key").is_err());
         assert!(parse_pairing_input("lanbridge://pair?name=abc").is_err());
+    }
+
+    #[test]
+    fn autostart_shortcut_path_ends_with_lnk() {
+        #[cfg(windows)]
+        {
+            if std::env::var_os("APPDATA").is_some() {
+                let p = autostart_shortcut_path().expect("startup path on Windows");
+                assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("LAN Bridge.lnk"));
+                assert_eq!(
+                    p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+                    Some("Startup")
+                );
+            }
+        }
     }
 }

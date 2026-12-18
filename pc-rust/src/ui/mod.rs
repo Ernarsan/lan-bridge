@@ -17,8 +17,9 @@ use tokio::sync::oneshot;
 
 use crate::chat::{decode_envelope, ChatMessage, ChatStore};
 use crate::config::{
-    app_data_dir, build_pairing_uri_with_token, load_config, load_or_create_identity,
-    parse_pairing_info, save_config, to_trusted_peers, AppConfig, TrustedPeerEntry,
+    app_data_dir, build_pairing_uri_with_token, is_autostart_enabled, load_config,
+    load_or_create_identity, parse_pairing_info, save_config, set_autostart_enabled,
+    to_trusted_peers, AppConfig, TrustedPeerEntry,
 };
 use crate::crypto::{fingerprint_hex, IdentityKeyPair, TrustedPeers};
 use crate::discovery::{detect_local_ipv4, MdnsAdvertiser, MdnsBrowser, MDNS_SERVICE_TYPE};
@@ -178,6 +179,8 @@ struct LanBridgeApp {
     new_peer_key: String,
     device_feedback: Option<(bool, String)>,
     security_feedback: Option<(bool, String)>,
+    autostart_enabled: bool,
+    settings_feedback: Option<(bool, String)>,
 
     logs: Vec<String>,
 }
@@ -289,6 +292,8 @@ impl LanBridgeApp {
             new_peer_key: String::new(),
             device_feedback: None,
             security_feedback: None,
+            autostart_enabled: is_autostart_enabled(),
+            settings_feedback: None,
             logs: initial_logs,
         }
     }
@@ -1046,6 +1051,8 @@ impl LanBridgeApp {
             || q.contains("ключ")
             || q.contains("лог")
             || q.contains("порт")
+            || q.contains("автозап")
+            || q.contains("windows")
         {
             self.active_tab = Tab::Settings;
         } else if q.contains("файл") || q.contains("отправ") || q.contains("при") {
@@ -2294,6 +2301,32 @@ impl LanBridgeApp {
                             self.persist_config();
                         }
 
+                        if sirocco_checkbox(
+                            ui,
+                            "Запускать вместе с Windows (автозапуск)",
+                            &mut self.autostart_enabled,
+                        )
+                        .changed()
+                        {
+                            match set_autostart_enabled(self.autostart_enabled) {
+                                Ok(()) => {
+                                    let msg = if self.autostart_enabled {
+                                        "Автозапуск Windows включён"
+                                    } else {
+                                        "Автозапуск Windows отключён"
+                                    }
+                                    .to_owned();
+                                    self.push_log(msg.clone());
+                                    self.settings_feedback = Some((true, msg));
+                                }
+                                Err(err) => {
+                                    self.autostart_enabled = is_autostart_enabled();
+                                    self.push_log(format!("Ошибка автозапуска: {err}"));
+                                    self.settings_feedback = Some((false, err));
+                                }
+                            }
+                        }
+
                         let mut changed = false;
                         changed |= sirocco_checkbox(
                             ui,
@@ -2310,6 +2343,13 @@ impl LanBridgeApp {
                         if changed {
                             self.sync_flags();
                             self.persist_config();
+                        }
+                        if let Some((ok, ref msg)) = self.settings_feedback {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.5)
+                                    .color(if ok { SUCCESS } else { DANGER }),
+                            );
                         }
                     },
                 );

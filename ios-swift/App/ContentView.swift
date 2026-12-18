@@ -793,6 +793,7 @@ private struct InboxScreen: View {
         ScrollView {
             VStack(spacing: 14) {
                 receiverStatusCard
+                backgroundKeepAliveCard
                 receivedFilesCard
                 incomingTextsCard
             }
@@ -840,6 +841,45 @@ private struct InboxScreen: View {
                     .foregroundStyle(SiroccoPalette.textSecondary)
                     Spacer()
                 }
+            }
+        }
+    }
+
+    private var backgroundKeepAliveCard: some View {
+        let keepAliveRunning = state.keepAliveInBackground && state.isBackgroundKeepAliveActive
+        return SiroccoCard(
+            title: "Не выгружать из памяти",
+            subtitle: state.keepAliveInBackground
+                ? (keepAliveRunning
+                    ? "Активно — приложение держится в памяти при сворачивании"
+                    : "Включено — удерживает соединение в фоне")
+                : "Выключено — iOS усыпит приём вскоре после сворачивания",
+            isHighlighted: keepAliveRunning,
+            accessory: {
+                SiroccoToggle(
+                    isOn: Binding(
+                        get: { state.keepAliveInBackground },
+                        set: { state.setKeepAliveInBackground($0) }
+                    )
+                )
+            }
+        ) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(
+                        keepAliveRunning
+                            ? SiroccoPalette.success
+                            : (state.keepAliveInBackground ? SiroccoPalette.gold : SiroccoPalette.textSecondary)
+                    )
+                    .frame(width: 8, height: 8)
+                Text(
+                    state.keepAliveInBackground
+                        ? "Работает в фоне при переключении приложений и блокировке экрана, чтобы ПК всегда мог прислать файл или чат (не смахивайте приложение вверх из панели задач)."
+                        : "Включите тумблер, чтобы LAN Bridge не засыпал в памяти iPhone."
+                )
+                .font(.system(size: 12))
+                .foregroundStyle(SiroccoPalette.textSecondary)
+                Spacer()
             }
         }
     }
@@ -1273,6 +1313,14 @@ private struct DevicesScreen: View {
                     SiroccoCheckboxRow(
                         title: "Не выключать экран при передаче",
                         isChecked: $state.keepScreenAwake
+                    )
+
+                    SiroccoCheckboxRow(
+                        title: "Не выгружать из памяти (фоновый режим)",
+                        isChecked: Binding(
+                            get: { state.keepAliveInBackground },
+                            set: { state.setKeepAliveInBackground($0) }
+                        )
                     )
 
                     SiroccoCheckboxRow(

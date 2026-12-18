@@ -77,6 +77,8 @@ public final class ChatPersistenceBox: @unchecked Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
+    private static let keepAliveDefaultsKey = "lanbridge.keepAliveInBackground"
+
     @Published public var identity: IdentityKeyPair
     @Published public var deviceName: String
     @Published public var trustedDevices: [TrustedDevice]
@@ -91,6 +93,8 @@ public final class AppState: ObservableObject {
     @Published public var chunkSizeKB: Double = 256
     @Published public var keepScreenAwake: Bool = true
     @Published public var clearTextAfterSend: Bool = true
+    @Published public var keepAliveInBackground: Bool = true
+    @Published public private(set) var isBackgroundKeepAliveActive: Bool = false
 
     @Published public var isBusy: Bool = false
     @Published public var isPairing: Bool = false
@@ -108,9 +112,11 @@ public final class AppState: ObservableObject {
 
     public let bonjourBrowser = BonjourBrowser()
     private let bonjourListener = BonjourListener()
+    private let backgroundKeepAlive = BackgroundKeepAlive()
     private let chatBox: ChatPersistenceBox
     private var cancellables: Set<AnyCancellable> = []
     private var toastDismissTask: Task<Void, Never>?
+    private var userPausedListener: Bool = false
 
     public init() {
         let loadedId = KeychainStore.loadOrCreateIdentity()
@@ -127,6 +133,9 @@ public final class AppState: ObservableObject {
         self.chatBox = box
         self.chatMessages = box.currentMessages()
 
+        let savedKeepAlive = UserDefaults.standard.object(forKey: Self.keepAliveDefaultsKey) as? Bool ?? true
+        self.keepAliveInBackground = savedKeepAlive
+
         if let first = loadedPeers.first {
             if let h = first.lastHost, !h.isEmpty {
                 self.targetHost = h
@@ -137,6 +146,12 @@ public final class AppState: ObservableObject {
         }
 
         appendLog("Инициализирован профиль (fp=\(loadedId.fingerprintHex))")
+        backgroundKeepAlive.$isActive
+            .receive(on: RunLoop.main)
+            .sink { [weak self] active in
+                self?.isBackgroundKeepAliveActive = active
+            }
+            .store(in: &cancellables)
         bonjourBrowser.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -153,6 +168,10 @@ public final class AppState: ObservableObject {
 
         if !loadedPeers.isEmpty {
             startListener()
+        }
+        if savedKeepAlive {
+            backgroundKeepAlive.start()
+            appendLog("Фоновый режим (в памяти) активен")
         }
     }
 
@@ -372,11 +391,51 @@ public final class AppState: ObservableObject {
         bonjourListener.updateTrustedPublicKeys(trustedPublicKeySet)
     }
 
+    public func setKeepAliveInBackground(_ enabled: Bool) {
+        keepAliveInBackground = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.keepAliveDefaultsKey)
+        if enabled {
+            backgroundKeepAlive.start()
+            if let err = backgroundKeepAlive.lastError {
+                showBanner(ok: false, text: "Фоновый режим: \(err)")
+                appendLog("Ошибка фонового режима: \(err)")
+            } else {
+                showBanner(ok: true, text: "Фоновый режим включён (приложение остаётся в памяти)")
+                appendLog("Фоновый режим (в памяти) включён")
+            }
+        } else {
+            backgroundKeepAlive.stop()
+            showBanner(ok: true, text: "Фоновый режим выключен")
+            appendLog("Фоновый режим (в памяти) выключен")
+        }
+    }
+
+    public func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            if keepAliveInBackground {
+                backgroundKeepAlive.ensureRunning()
+            }
+        case .active:
+            if keepAliveInBackground {
+                backgroundKeepAlive.ensureRunning()
+            }
+            if !trustedDevices.isEmpty {
+                if !isListenerActive && !userPausedListener {
+                    startListener()
+                }
+                syncChat(silent: true)
+            }
+        default:
+            break
+        }
+    }
+
     public func regenerateIdentity() {
         identity = KeychainStore.regenerateIdentity()
         bonjourBrowser.start(excludeFingerprint: identity.fingerprintHex)
         if isListenerActive {
-            stopListener()
+            stopListener(byUser: false)
             startListener()
         }
         showBanner(ok: true, text: "Новый ключ (fp=\(identity.fingerprintHex))")
@@ -392,6 +451,7 @@ public final class AppState: ObservableObject {
     }
 
     public func startListener() {
+        userPausedListener = false
         let trusted = trustedPublicKeySet
         guard !trusted.isEmpty else {
             showBanner(ok: false, text: "Добавьте ПК во вкладке «Устройства» перед запуском приёма")
@@ -469,7 +529,10 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func stopListener() {
+    public func stopListener(byUser: Bool = true) {
+        if byUser {
+            userPausedListener = true
+        }
         bonjourListener.stop()
         isListenerActive = false
         listenerPort = 0
@@ -738,6 +801,7 @@ public final class AppState: ObservableObject {
 
 @main
 public struct LANBridgeApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var state = AppState()
 
     public init() {}
@@ -747,6 +811,9 @@ public struct LANBridgeApp: App {
             ContentView()
                 .environmentObject(state)
                 .preferredColorScheme(.dark)
+                .onChange(of: scenePhase) { _, newPhase in
+                    state.handleScenePhaseChange(newPhase)
+                }
         }
     }
 }
