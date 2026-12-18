@@ -176,26 +176,85 @@ final class LANBridgeVectorTests: XCTestCase {
         XCTAssertEqual(eI.publicKey.rawRepresentation.hexString, v.handshake.e_i_pub_hex)
         XCTAssertEqual(eR.publicKey.rawRepresentation.hexString, v.handshake.e_r_pub_hex)
 
-        let initHs = try InitiatorHandshake.start(identity: initId, ephemeralPrivateKey: eI)
-        XCTAssertEqual(initHs.clientHello.hexString, v.handshake.client_hello_hex)
+        let rustClientHello = try dataFromHex(v.handshake.client_hello_hex)
+        let rustServerHello = try dataFromHex(v.handshake.server_hello_hex)
+        let rustClientSigInput = try dataFromHex(v.handshake.client_sig_input_hex)
+        let rustServerSigInput = try dataFromHex(v.handshake.server_sig_input_hex)
+        let rustSigI = try dataFromHex(v.handshake.sig_i_hex)
+        let rustSigR = try dataFromHex(v.handshake.sig_r_hex)
 
-        let (serverHello, respKeys) = try responderHandshake(
+        // Verify Rust's deterministic RFC 8032 Ed25519 signatures in Swift CryptoKit
+        XCTAssertTrue(IdentityKeyPair.verify(signature: rustSigI, over: rustClientSigInput, publicKeyBytes: initId.publicKeyBytes))
+        XCTAssertTrue(IdentityKeyPair.verify(signature: rustSigR, over: rustServerSigInput, publicKeyBytes: respId.publicKeyBytes))
+
+        // Note: CryptoKit uses hedged/randomized Ed25519 signing, so signature bytes [68..<132]
+        // differ per call while prefix [0..<68] matches bit-for-bit and both sides verify each other.
+        let initHs = try InitiatorHandshake.start(identity: initId, ephemeralPrivateKey: eI)
+        XCTAssertEqual(initHs.clientHello.count, 132)
+        XCTAssertEqual(
+            initHs.clientHello.subdataZeroBased(offset: 0, count: 68),
+            rustClientHello.subdataZeroBased(offset: 0, count: 68)
+        )
+        XCTAssertTrue(
+            IdentityKeyPair.verify(
+                signature: initHs.clientHello.subdataZeroBased(offset: 68, count: 64),
+                over: rustClientSigInput,
+                publicKeyBytes: initId.publicKeyBytes
+            )
+        )
+
+        // Cross-side verification: Swift initiator verifies Rust SERVER_HELLO; Swift responder verifies Rust CLIENT_HELLO
+        _ = try initHs.finish(serverHello: rustServerHello, trustedPublicKeys: [respId.publicKeyBytes])
+        let (swiftServerHello, _) = try responderHandshake(
+            identity: respId,
+            clientHello: rustClientHello,
+            trustedPublicKeys: [initId.publicKeyBytes],
+            ephemeralPrivateKey: eR
+        )
+        XCTAssertEqual(swiftServerHello.count, 132)
+        XCTAssertEqual(
+            swiftServerHello.subdataZeroBased(offset: 0, count: 68),
+            rustServerHello.subdataZeroBased(offset: 0, count: 68)
+        )
+        XCTAssertTrue(
+            IdentityKeyPair.verify(
+                signature: swiftServerHello.subdataZeroBased(offset: 68, count: 64),
+                over: rustServerSigInput,
+                publicKeyBytes: respId.publicKeyBytes
+            )
+        )
+
+        // Exact X25519 shared secret, transcript hash, and HKDF session keys on Rust's exact transcript
+        let shared = try eI.sharedSecretFromKeyAgreement(with: eR.publicKey)
+        let sharedBytes = shared.withUnsafeBytes { Data($0) }
+        XCTAssertEqual(sharedBytes.hexString, v.handshake.shared_secret_hex)
+
+        var rustTranscript = Data()
+        rustTranscript.append(rustClientHello)
+        rustTranscript.append(rustServerHello)
+        XCTAssertEqual(IdentityKeyPair.sha256(rustTranscript).hexString, v.handshake.transcript_hash_hex)
+
+        let (kC2S, kS2C) = deriveSessionKeys(
+            sharedSecret: shared,
+            clientHello: rustClientHello,
+            serverHello: rustServerHello
+        )
+        XCTAssertEqual(keyBytes(kC2S).hexString, v.handshake.k_c2s_hex)
+        XCTAssertEqual(keyBytes(kS2C).hexString, v.handshake.k_s2c_hex)
+
+        // End-to-end Swift-to-Swift agreement produces matching opposing session keys
+        let (e2eServerHello, respKeys) = try responderHandshake(
             identity: respId,
             clientHello: initHs.clientHello,
             trustedPublicKeys: [initId.publicKeyBytes],
             ephemeralPrivateKey: eR
         )
-        XCTAssertEqual(serverHello.hexString, v.handshake.server_hello_hex)
-
         let initKeys = try initHs.finish(
-            serverHello: serverHello,
+            serverHello: e2eServerHello,
             trustedPublicKeys: [respId.publicKeyBytes]
         )
-
-        XCTAssertEqual(keyBytes(initKeys.txKey).hexString, v.handshake.k_c2s_hex)
-        XCTAssertEqual(keyBytes(initKeys.rxKey).hexString, v.handshake.k_s2c_hex)
-        XCTAssertEqual(keyBytes(respKeys.txKey).hexString, v.handshake.k_s2c_hex)
-        XCTAssertEqual(keyBytes(respKeys.rxKey).hexString, v.handshake.k_c2s_hex)
+        XCTAssertEqual(keyBytes(initKeys.txKey), keyBytes(respKeys.rxKey))
+        XCTAssertEqual(keyBytes(initKeys.rxKey), keyBytes(respKeys.txKey))
     }
 
     func testHandshakeRejectsUntrustedAndTampered() throws {

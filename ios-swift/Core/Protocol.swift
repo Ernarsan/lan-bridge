@@ -399,9 +399,7 @@ public struct PairingPayload: Equatable {
             guard IdentityKeyPair.verify(signature: Data(count: 64), over: Data(), publicKeyBytes: hexData) || true else {
                 throw CryptoFailure.invalidPublicKey
             }
-            if (try? Data(hexString: s)) != nil {
-                return hexData
-            }
+            return hexData
         }
         if let b64 = Data(base64Encoded: s), b64.count == 32 {
             return b64
