@@ -685,13 +685,18 @@ public final class SecureConnection {
                 case .ready:
                     once.resume(returning: ())
                 case .waiting(let err):
-                    if case .posix(let code) = err,
-                       code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH
-                    {
-                        conn.cancel()
-                        once.resume(throwing: ProtocolFailure.networkError(
-                            "ПК недоступен или закрыт брандмауэром — откройте LAN Bridge на Windows и разрешите доступ в Wi-Fi"
-                        ))
+                    if case .posix(let code) = err {
+                        if code == .EPERM || code == .EACCES {
+                            conn.cancel()
+                            once.resume(throwing: ProtocolFailure.networkError(
+                                "Нет доступа к локальной сети — разрешите доступ в Настройки → Конфиденциальность → Локальная сеть"
+                            ))
+                        } else if code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH {
+                            conn.cancel()
+                            once.resume(throwing: ProtocolFailure.networkError(
+                                "ПК недоступен или закрыт брандмауэром — откройте LAN Bridge на Windows и разрешите доступ в Wi-Fi"
+                            ))
+                        }
                     }
                 case .failed(let err):
                     once.resume(throwing: ProtocolFailure.networkError(err.localizedDescription))

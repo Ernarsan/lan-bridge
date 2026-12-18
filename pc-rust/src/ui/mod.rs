@@ -15,15 +15,14 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+use crate::chat::{decode_envelope, ChatMessage, ChatStore};
 use crate::config::{
     app_data_dir, build_pairing_uri_with_token, load_config, load_or_create_identity,
     parse_pairing_info, save_config, to_trusted_peers, AppConfig, TrustedPeerEntry,
 };
 use crate::crypto::{fingerprint_hex, IdentityKeyPair, TrustedPeers};
 use crate::discovery::{detect_local_ipv4, MdnsAdvertiser, MdnsBrowser, MDNS_SERVICE_TYPE};
-use crate::protocol::{
-    handle_pairing_request, Message, SecureStream, PAIRING_MAGIC,
-};
+use crate::protocol::{handle_pairing_request, Message, SecureStream, PAIRING_MAGIC};
 use crate::transfer::{self, FileOfferData, SendOptions};
 
 use theme::{
@@ -36,9 +35,12 @@ use widgets::{
     section_card, sirocco_button, sirocco_checkbox, NavIcon,
 };
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Home,
+    Chat,
     Devices,
     Settings,
 }
@@ -47,6 +49,7 @@ impl Tab {
     fn subtitle(self) -> &'static str {
         match self {
             Tab::Home => "Отправка и приём файлов с iPhone",
+            Tab::Chat => "Синхронизированный чат (ПК ⇄ iPhone)",
             Tab::Devices => "Подключение по QR-коду и устройства",
             Tab::Settings => "Папка сохранения, сеть и журнал",
         }
@@ -74,7 +77,11 @@ struct ReceivedFile {
 enum UiEvent {
     Log(String),
     PingResult(Result<f64, String>),
-    TextSent(Result<usize, String>),
+    ChatSyncFinished {
+        silent: bool,
+        result: Result<usize, String>,
+    },
+    ChatUpdated,
     SendProgress(u64, u64),
     FileSent(Result<(String, u64, u64, f64, [u8; 32]), String>),
     ListenerStarted(String),
@@ -127,6 +134,9 @@ struct LanBridgeApp {
 
     trusted_live: Arc<RwLock<TrustedPeers>>,
     pairing_token: Arc<Mutex<[u8; 16]>>,
+    chat_store: Arc<Mutex<ChatStore>>,
+    chat_path: PathBuf,
+    chat_messages: Vec<ChatMessage>,
 
     active_tab: Tab,
     search_query: String,
@@ -149,6 +159,11 @@ struct LanBridgeApp {
     selected_file: Option<PathBuf>,
     selected_file_size: u64,
     text_draft: String,
+    chat_input: String,
+    chat_syncing: bool,
+    chat_status: Option<(bool, String)>,
+    chat_clear_confirm: bool,
+
     sending: bool,
     send_progress: Option<(u64, u64)>,
     send_status: Option<(bool, String)>,
@@ -180,7 +195,7 @@ impl LanBridgeApp {
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(3)
             .build()
             .expect("tokio runtime");
 
@@ -190,6 +205,11 @@ impl LanBridgeApp {
             Ok(id) => id,
             Err(_) => IdentityKeyPair::generate(),
         };
+
+        let chat_path = data_dir.join("chat_history.json");
+        let loaded_chat = ChatStore::load_from_file(&chat_path);
+        let chat_messages = loaded_chat.messages.clone();
+        let chat_store = Arc::new(Mutex::new(loaded_chat));
 
         let trusted_live = Arc::new(RwLock::new(to_trusted_peers(&config.trusted_peers)));
         let pairing_token = Arc::new(Mutex::new(generate_pairing_token()));
@@ -233,6 +253,9 @@ impl LanBridgeApp {
             identity,
             trusted_live,
             pairing_token,
+            chat_store,
+            chat_path,
+            chat_messages,
             active_tab: Tab::Home,
             search_query: String::new(),
             tx_ev,
@@ -250,6 +273,10 @@ impl LanBridgeApp {
             selected_file: None,
             selected_file_size: 0,
             text_draft: String::new(),
+            chat_input: String::new(),
+            chat_syncing: false,
+            chat_status: None,
+            chat_clear_confirm: false,
             sending: false,
             send_progress: None,
             send_status: None,
@@ -271,6 +298,12 @@ impl LanBridgeApp {
         if self.logs.len() > 400 {
             let drain = self.logs.len() - 400;
             self.logs.drain(..drain);
+        }
+    }
+
+    fn refresh_chat_cache(&mut self) {
+        if let Ok(g) = self.chat_store.lock() {
+            self.chat_messages = g.messages.clone();
         }
     }
 
@@ -370,7 +403,7 @@ impl LanBridgeApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx_ev.try_recv() {
             match ev {
                 UiEvent::Log(line) => self.push_log(line),
@@ -386,20 +419,28 @@ impl LanBridgeApp {
                         self.last_ping_rtt = Some((false, friendly));
                     }
                 },
-                UiEvent::TextSent(res) => {
+                UiEvent::ChatUpdated => {
+                    self.refresh_chat_cache();
+                }
+                UiEvent::ChatSyncFinished { silent, result } => {
+                    self.chat_syncing = false;
                     self.sending = false;
-                    match res {
-                        Ok(bytes) => {
-                            self.push_log(format!("Текст отправлен ({bytes} Б)"));
-                            self.send_status = Some((true, "Текст отправлен на iPhone".to_owned()));
-                            if self.config.clear_text_after_send {
-                                self.text_draft.clear();
+                    self.refresh_chat_cache();
+                    match result {
+                        Ok(count) => {
+                            let status_txt = format!("Синхронизировано ({count} сообщ.)");
+                            self.chat_status = Some((true, status_txt));
+                            if !silent {
+                                self.send_status = Some((true, "Отправлено в чат".to_owned()));
                             }
                         }
                         Err(e) => {
                             let friendly = friendly_network_error(&e);
-                            self.push_log(format!("Ошибка отправки текста: {e}"));
-                            self.send_status = Some((false, friendly));
+                            self.push_log(format!("Синхронизация чата: {e}"));
+                            if !silent {
+                                self.chat_status = Some((false, friendly.clone()));
+                                self.send_status = Some((false, friendly));
+                            }
                         }
                     }
                 }
@@ -513,6 +554,7 @@ impl LanBridgeApp {
                     self.device_feedback = Some((true, msg.clone()));
                     self.push_log(msg);
                     self.active_tab = Tab::Home;
+                    self.trigger_sync_chat(ctx, true);
                 }
                 UiEvent::RecvProgress(name, done, total) => {
                     self.recv_progress = Some((name, done, total));
@@ -570,9 +612,11 @@ impl LanBridgeApp {
 
         let bind_addr = self.config.bind_addr.clone();
         let out_dir = self.config.out_dir.clone();
-        let identity = self.cloned_identity();
+        let identity = Arc::new(self.cloned_identity());
         let trusted_live = Arc::clone(&self.trusted_live);
         let pairing_token = Arc::clone(&self.pairing_token);
+        let chat_store = Arc::clone(&self.chat_store);
+        let chat_path = self.chat_path.clone();
         let tx = self.tx_ev.clone();
         let ctx = ctx.clone();
         let flags = self.listener_flags.clone();
@@ -602,82 +646,96 @@ impl LanBridgeApp {
                         match accepted {
                             Ok((mut socket, peer_addr)) => {
                                 let _ = socket.set_nodelay(flags.tcp_nodelay.load(Ordering::Relaxed));
-                                let _ = tx.send(UiEvent::Log(format!("Подключение от {peer_addr}")));
-                                ctx.request_repaint();
+                                let identity_c = Arc::clone(&identity);
+                                let trusted_c = Arc::clone(&trusted_live);
+                                let token_c = Arc::clone(&pairing_token);
+                                let chat_c = Arc::clone(&chat_store);
+                                let chat_path_c = chat_path.clone();
+                                let out_dir_c = out_dir.clone();
+                                let flags_c = flags.clone();
+                                let tx_c = tx.clone();
+                                let ctx_c = ctx.clone();
 
-                                let mut prefix = [0u8; 4];
-                                let prefix_res = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    socket.read_exact(&mut prefix),
-                                )
-                                .await;
+                                tokio::spawn(async move {
+                                    let _ = tx_c.send(UiEvent::Log(format!("Подключение от {peer_addr}")));
+                                    ctx_c.request_repaint();
 
-                                match prefix_res {
-                                    Ok(Ok(_)) => {
-                                        if prefix == PAIRING_MAGIC {
-                                            let expected = pairing_token
-                                                .lock()
-                                                .map(|g| *g)
-                                                .unwrap_or_else(|_| [0u8; 16]);
-                                            match handle_pairing_request(&mut socket, &expected).await {
-                                                Ok(req) => {
-                                                    if let Ok(mut g) = pairing_token.lock() {
-                                                        *g = generate_pairing_token();
+                                    let mut prefix = [0u8; 4];
+                                    let prefix_res = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        socket.read_exact(&mut prefix),
+                                    )
+                                    .await;
+
+                                    match prefix_res {
+                                        Ok(Ok(_)) => {
+                                            if prefix == PAIRING_MAGIC {
+                                                let expected = token_c
+                                                    .lock()
+                                                    .map(|g| *g)
+                                                    .unwrap_or_else(|_| [0u8; 16]);
+                                                match handle_pairing_request(&mut socket, &expected).await {
+                                                    Ok(req) => {
+                                                        if let Ok(mut g) = token_c.lock() {
+                                                            *g = generate_pairing_token();
+                                                        }
+                                                        if let Ok(mut t) = trusted_c.write() {
+                                                            t.insert(req.pubkey);
+                                                        }
+                                                        let _ = tx_c.send(UiEvent::PeerPaired {
+                                                            name: req.name,
+                                                            pubkey_hex: hex::encode(req.pubkey),
+                                                            peer_ip: peer_addr.ip().to_string(),
+                                                            listen_port: req.listen_port,
+                                                        });
                                                     }
-                                                    if let Ok(mut t) = trusted_live.write() {
-                                                        t.insert(req.pubkey);
+                                                    Err(err) => {
+                                                        let _ = tx_c.send(UiEvent::Log(format!(
+                                                            "[{peer_addr}] QR-сопряжение отклонено: {err}"
+                                                        )));
                                                     }
-                                                    let _ = tx.send(UiEvent::PeerPaired {
-                                                        name: req.name,
-                                                        pubkey_hex: hex::encode(req.pubkey),
-                                                        peer_ip: peer_addr.ip().to_string(),
-                                                        listen_port: req.listen_port,
-                                                    });
                                                 }
-                                                Err(err) => {
-                                                    let _ = tx.send(UiEvent::Log(format!(
-                                                        "[{peer_addr}] QR-сопряжение отклонено: {err}"
+                                                ctx_c.request_repaint();
+                                            } else {
+                                                let trusted_snapshot = trusted_c
+                                                    .read()
+                                                    .map(|g| g.clone())
+                                                    .unwrap_or_default();
+                                                let res = handle_gui_connection(
+                                                    socket,
+                                                    prefix,
+                                                    &identity_c,
+                                                    &trusted_snapshot,
+                                                    &out_dir_c,
+                                                    &flags_c,
+                                                    &chat_c,
+                                                    &chat_path_c,
+                                                    &tx_c,
+                                                    &ctx_c,
+                                                )
+                                                .await;
+                                                if let Err(err) = res {
+                                                    let _ = tx_c.send(UiEvent::Log(format!(
+                                                        "[{peer_addr}] {err}"
                                                     )));
+                                                    ctx_c.request_repaint();
                                                 }
-                                            }
-                                            ctx.request_repaint();
-                                        } else {
-                                            let trusted_snapshot = trusted_live
-                                                .read()
-                                                .map(|g| g.clone())
-                                                .unwrap_or_default();
-                                            let res = handle_gui_connection(
-                                                socket,
-                                                prefix,
-                                                &identity,
-                                                &trusted_snapshot,
-                                                &out_dir,
-                                                &flags,
-                                                &tx,
-                                                &ctx,
-                                            )
-                                            .await;
-                                            if let Err(err) = res {
-                                                let _ = tx.send(UiEvent::Log(format!(
-                                                    "[{peer_addr}] {err}"
-                                                )));
-                                                ctx.request_repaint();
                                             }
                                         }
+                                        Ok(Err(err)) => {
+                                            let _ = tx_c.send(UiEvent::Log(format!(
+                                                "[{peer_addr}] разрыв чтения: {err}"
+                                            )));
+                                            ctx_c.request_repaint();
+                                        }
+                                        Err(_) => {
+                                            let _ = tx_c.send(UiEvent::Log(format!(
+                                                "[{peer_addr}] таймаут заголовка"
+                                            )));
+                                            ctx_c.request_repaint();
+                                        }
                                     }
-                                    Ok(Err(err)) => {
-                                        let _ = tx.send(UiEvent::Log(format!(
-                                            "[{peer_addr}] разрыв чтения: {err}"
-                                        )));
-                                        ctx.request_repaint();
-                                    }
-                                    Err(_) => {
-                                        let _ = tx.send(UiEvent::Log(format!(
-                                            "[{peer_addr}] таймаут заголовка"
-                                        )));
-                                        ctx.request_repaint();
-                                    }
-                                }
+                                });
                             }
                             Err(err) => {
                                 let _ = tx.send(UiEvent::Log(format!("Ошибка accept: {err}")));
@@ -716,10 +774,7 @@ impl LanBridgeApp {
 
         self.rt.spawn(async move {
             let res: Result<f64, String> = async {
-                let sock = TcpStream::connect(&addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = sock.set_nodelay(nodelay);
+                let sock = connect_with_timeout(&addr, nodelay).await?;
                 let mut stream = SecureStream::connect_initiator(sock, &identity, &trusted)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -749,51 +804,102 @@ impl LanBridgeApp {
         });
     }
 
-    fn trigger_send_text(&mut self, ctx: &egui::Context) {
-        if self.sending {
+    fn send_chat_text(&mut self, text: String, ctx: &egui::Context) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.send_status = Some((false, "Введите текст для отправки".to_owned()));
             return;
         }
-        if self.text_draft.trim().is_empty() {
-            self.send_status = Some((false, "Введите текст для отправки".to_owned()));
+
+        let my_fp = self.identity.fingerprint_hex();
+        let my_name = self.config.device_name.clone();
+        if let Ok(mut g) = self.chat_store.lock() {
+            g.append_local(&my_fp, &my_name, &trimmed);
+            let _ = g.save_to_file(&self.chat_path);
+        }
+        self.refresh_chat_cache();
+
+        if self.config.trusted_peers.is_empty() {
+            self.chat_status = Some((true, "Сохранено локально (подключите iPhone для синхронизации)".to_owned()));
+            return;
+        }
+        self.trigger_sync_chat(ctx, false);
+    }
+
+    fn trigger_sync_chat(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.chat_syncing {
             return;
         }
         let trusted = self.trusted_set();
         if trusted.is_empty() {
-            self.send_status = Some((false, "Сначала подключите iPhone по QR".to_owned()));
+            if !silent {
+                self.chat_status = Some((false, "Сначала подключите iPhone по QR".to_owned()));
+            }
             return;
         }
 
-        self.sending = true;
-        self.send_status = None;
+        self.chat_syncing = true;
         let addr = self.config.target_addr.clone();
         let nodelay = self.config.tcp_nodelay;
-        let message = self.text_draft.clone();
         let identity = self.cloned_identity();
+        let chat_store = Arc::clone(&self.chat_store);
+        let chat_path = self.chat_path.clone();
         let tx = self.tx_ev.clone();
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
             let res: Result<usize, String> = async {
-                let sock = TcpStream::connect(&addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = sock.set_nodelay(nodelay);
+                let sock = connect_with_timeout(&addr, nodelay).await?;
                 let mut stream = SecureStream::connect_initiator(sock, &identity, &trusted)
                     .await
                     .map_err(|e| e.to_string())?;
-                let len = message.len();
+
+                let req_wire = {
+                    let guard = chat_store.lock().map_err(|_| "lock poisoned".to_owned())?;
+                    guard.encode_envelope("sync_req").map_err(|e| e.to_string())?
+                };
                 stream
-                    .send_message(&Message::Text(message))
+                    .send_message(&Message::Text(req_wire))
                     .await
                     .map_err(|e| e.to_string())?;
+
+                let reply = tokio::time::timeout(Duration::from_secs(6), stream.recv_message())
+                    .await
+                    .map_err(|_| "таймаут ответа чата от iPhone".to_owned())?
+                    .map_err(|e| e.to_string())?;
+
+                if let Some(Message::Text(reply_raw)) = reply {
+                    if let Some(env) = decode_envelope(&reply_raw) {
+                        let mut guard = chat_store.lock().map_err(|_| "lock poisoned".to_owned())?;
+                        guard.merge(env.messages, env.cleared_before_ms);
+                        let _ = guard.save_to_file(&chat_path);
+                    }
+                }
                 let _ = stream.shutdown().await;
-                Ok(len)
+                let count = chat_store.lock().map(|g| g.messages.len()).unwrap_or(0);
+                Ok(count)
             }
             .await;
 
-            let _ = tx.send(UiEvent::TextSent(res));
+            let _ = tx.send(UiEvent::ChatSyncFinished {
+                silent,
+                result: res,
+            });
             ctx.request_repaint();
         });
+    }
+
+    fn clear_chat(&mut self, ctx: &egui::Context) {
+        if let Ok(mut g) = self.chat_store.lock() {
+            g.clear_now();
+            let _ = g.save_to_file(&self.chat_path);
+        }
+        self.refresh_chat_cache();
+        self.chat_clear_confirm = false;
+        self.chat_status = Some((true, "Чат очищен".to_owned()));
+        if !self.config.trusted_peers.is_empty() {
+            self.trigger_sync_chat(ctx, true);
+        }
     }
 
     fn trigger_send_file(&mut self, ctx: &egui::Context) {
@@ -824,10 +930,7 @@ impl LanBridgeApp {
         self.rt.spawn(async move {
             let started = Instant::now();
             let res: Result<(String, u64, u64, f64, [u8; 32]), String> = async {
-                let sock = TcpStream::connect(&addr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = sock.set_nodelay(nodelay);
+                let sock = connect_with_timeout(&addr, nodelay).await?;
                 let mut stream = SecureStream::connect_initiator(sock, &identity, &trusted)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -930,7 +1033,13 @@ impl LanBridgeApp {
         if q.is_empty() {
             return;
         }
-        if q.contains("qr") || q.contains("подключ") || q.contains("устрой") || q.contains("wifi") {
+        if q.contains("чат") || q.contains("перепис") || q.contains("сообщ") {
+            self.active_tab = Tab::Chat;
+        } else if q.contains("qr")
+            || q.contains("подключ")
+            || q.contains("устрой")
+            || q.contains("wifi")
+        {
             self.active_tab = Tab::Devices;
         } else if q.contains("настр")
             || q.contains("папк")
@@ -939,8 +1048,7 @@ impl LanBridgeApp {
             || q.contains("порт")
         {
             self.active_tab = Tab::Settings;
-        } else if q.contains("файл") || q.contains("текст") || q.contains("отправ") || q.contains("при")
-        {
+        } else if q.contains("файл") || q.contains("отправ") || q.contains("при") {
             self.active_tab = Tab::Home;
         }
     }
@@ -1091,6 +1199,19 @@ impl LanBridgeApp {
         }
         if rail_button(
             &mut rail_ui,
+            NavIcon::Logs,
+            self.active_tab == Tab::Chat,
+            "Общий чат (ПК ⇄ iPhone)",
+        )
+        .clicked()
+        {
+            self.active_tab = Tab::Chat;
+            if !self.config.trusted_peers.is_empty() {
+                self.trigger_sync_chat(ctx, true);
+            }
+        }
+        if rail_button(
+            &mut rail_ui,
             NavIcon::Devices,
             self.active_tab == Tab::Devices,
             "Подключить iPhone (QR-код)",
@@ -1172,13 +1293,18 @@ impl LanBridgeApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(&mut ws_ui, |ui| match self.active_tab {
-                Tab::Home => self.render_tab_home(ui, ctx),
-                Tab::Devices => self.render_tab_devices(ui, ctx),
-                Tab::Settings => self.render_tab_settings(ui, ctx),
-            });
+        if self.active_tab == Tab::Chat {
+            self.render_tab_chat(&mut ws_ui, ctx);
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut ws_ui, |ui| match self.active_tab {
+                    Tab::Home => self.render_tab_home(ui, ctx),
+                    Tab::Devices => self.render_tab_devices(ui, ctx),
+                    Tab::Settings => self.render_tab_settings(ui, ctx),
+                    Tab::Chat => {}
+                });
+        }
     }
 
     fn render_tab_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1235,7 +1361,6 @@ impl LanBridgeApp {
             );
             ui.add_space(12.0);
         } else {
-            // Compact connected device status bar
             egui::Frame::new()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1291,7 +1416,6 @@ impl LanBridgeApp {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left column: Send to iPhone
             ui.vertical(|ui| {
                 ui.set_width(left_w);
                 ui.set_max_width(left_w);
@@ -1396,32 +1520,38 @@ impl LanBridgeApp {
 
                 section_card(
                     ui,
-                    "Отправить текст",
-                    "Ссылки, пароли и заметки — прямо на iPhone",
+                    "Быстрый текст (в общий чат)",
+                    "Сохраняется в истории и синхронизируется с iPhone",
                     None,
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.add_sized(
-                            [ui.available_width(), 66.0],
+                            [ui.available_width(), 64.0],
                             egui::TextEdit::multiline(&mut self.text_draft)
                                 .hint_text("Введите текст или вставьте Ctrl+V...")
                                 .font(FontId::proportional(12.5)),
                         );
                         ui.horizontal(|ui| {
-                            if sirocco_button(ui, "Отправить текст", true).clicked()
-                                && !self.sending
+                            if sirocco_button(ui, "Отправить в чат", true).clicked()
+                                && !self.chat_syncing
                             {
-                                self.trigger_send_text(ctx);
+                                let msg = self.text_draft.clone();
+                                if self.config.clear_text_after_send && !msg.trim().is_empty() {
+                                    self.text_draft.clear();
+                                }
+                                self.send_chat_text(msg, ctx);
                             }
-                            if sirocco_button(ui, "Очистить", false).clicked() {
-                                self.text_draft.clear();
+                            if sirocco_button(ui, "Открыть чат", false).clicked() {
+                                self.active_tab = Tab::Chat;
+                                if !self.config.trusted_peers.is_empty() {
+                                    self.trigger_sync_chat(ctx, true);
+                                }
                             }
                         });
                     },
                 );
             });
 
-            // Right column: Inbox from iPhone (always listening!)
             ui.vertical(|ui| {
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
@@ -1544,7 +1674,7 @@ impl LanBridgeApp {
                                 });
                         }
 
-                        for item in self.received_texts.iter().take(5) {
+                        for item in self.received_texts.iter().take(3) {
                             egui::Frame::new()
                                 .fill(BG_INPUT)
                                 .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
@@ -1583,7 +1713,205 @@ impl LanBridgeApp {
         });
     }
 
-    fn render_tab_devices(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn render_tab_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let my_fp = self.identity.fingerprint_hex();
+
+        // Top sync bar
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Общий чат")
+                            .family(semibold_family())
+                            .size(14.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    if let Some((ok, ref st)) = self.chat_status {
+                        badge_pill(ui, st, ok);
+                    } else {
+                        badge_pill(
+                            ui,
+                            &format!("Сообщений: {}", self.chat_messages.len()),
+                            false,
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if self.chat_clear_confirm {
+                            if sirocco_button(ui, "Отмена", false).clicked() {
+                                self.chat_clear_confirm = false;
+                            }
+                            if sirocco_button(ui, "Подтвердить очистку", true).clicked() {
+                                self.clear_chat(ctx);
+                            }
+                        } else if sirocco_button(ui, "Очистить", false).clicked()
+                            && !self.chat_messages.is_empty()
+                        {
+                            self.chat_clear_confirm = true;
+                        }
+
+                        let sync_lbl = if self.chat_syncing {
+                            "Синхронизация..."
+                        } else {
+                            "Синхронизировать"
+                        };
+                        if sirocco_button(ui, sync_lbl, false).clicked() && !self.chat_syncing {
+                            self.trigger_sync_chat(ctx, false);
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // Chat messages feed filling middle space
+        let composer_reserve = 74.0;
+        let feed_h = (ui.available_height() - composer_reserve).max(160.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgb(18, 16, 15))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_height(feed_h);
+                ui.set_max_height(feed_h);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.chat_messages.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Чат пуст. Напишите текст или ссылку ниже — переписка автоматически сохраняется и синхронизируется с iPhone.",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            });
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let max_bubble_w = (ui.available_width() * 0.74).max(240.0);
+                            for msg in &self.chat_messages {
+                                let is_mine = msg.sender_fp == my_fp;
+                                let time_str = format_ts_hm(msg.ts_ms);
+                                let bubble_fill = if is_mine {
+                                    Color32::from_rgb(44, 37, 25)
+                                } else {
+                                    BG_INPUT
+                                };
+                                let bubble_stroke = if is_mine {
+                                    Stroke::new(1.0_f32, ACCENT_GOLD.linear_multiply(0.45))
+                                } else {
+                                    Stroke::new(1.0_f32, BORDER_INPUT)
+                                };
+
+                                let layout = if is_mine {
+                                    egui::Layout::right_to_left(egui::Align::TOP)
+                                } else {
+                                    egui::Layout::left_to_right(egui::Align::TOP)
+                                };
+
+                                ui.with_layout(layout, |ui| {
+                                    egui::Frame::new()
+                                        .fill(bubble_fill)
+                                        .stroke(bubble_stroke)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(max_bubble_w);
+                                            ui.with_layout(
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(&msg.sender_name)
+                                                                .family(semibold_family())
+                                                                .size(11.0)
+                                                                .color(if is_mine {
+                                                                    ACCENT_GOLD
+                                                                } else {
+                                                                    TEXT_SECONDARY
+                                                                }),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(&time_str)
+                                                                .size(10.5)
+                                                                .color(TEXT_SECONDARY),
+                                                        );
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("Копировать")
+                                                                        .size(10.5)
+                                                                        .color(ACCENT_GOLD),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ctx.copy_text(msg.text.clone());
+                                                            self.chat_status = Some((
+                                                                true,
+                                                                "Скопировано в буфер".to_owned(),
+                                                            ));
+                                                        }
+                                                    });
+                                                    ui.label(
+                                                        egui::RichText::new(&msg.text)
+                                                            .size(13.0)
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                });
+                            }
+                        }
+                    });
+            });
+
+        ui.add_space(10.0);
+
+        // Bottom composer (Enter sends, Shift+Enter newline)
+        let mut send_pressed = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+            && !self.chat_input.trim().is_empty()
+        {
+            let trimmed = self.chat_input.trim_end_matches(&['\r', '\n'][..]).to_owned();
+            if !trimmed.is_empty() {
+                self.chat_input = trimmed;
+                send_pressed = true;
+            }
+        }
+
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 115.0).max(160.0);
+            ui.add_sized(
+                [input_w, 46.0],
+                egui::TextEdit::multiline(&mut self.chat_input)
+                    .hint_text("Напишите сообщение (Enter — отправить, Shift+Enter — новая строка)...")
+                    .font(FontId::proportional(13.0)),
+            );
+            if sirocco_button(ui, "Отправить", true).clicked() {
+                send_pressed = true;
+            }
+        });
+
+        if send_pressed && !self.chat_syncing {
+            let text = self.chat_input.clone();
+            self.chat_input.clear();
+            self.send_chat_text(text, ctx);
+        }
+    }
+
+    fn render_tab_devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let total_w = ui.available_width();
         let gap = 14.0;
         let left_w = ((total_w - gap) * 0.48).max(250.0);
@@ -1592,7 +1920,6 @@ impl LanBridgeApp {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left: QR pairing + Wi-Fi Bonjour
             ui.vertical(|ui| {
                 ui.set_width(left_w);
                 ui.set_max_width(left_w);
@@ -1690,13 +2017,13 @@ impl LanBridgeApp {
                                 self.persist_config();
                                 self.push_log(format!("Выбран узел Wi-Fi {name} ({addr})"));
                                 self.active_tab = Tab::Home;
+                                self.trigger_sync_chat(ctx, true);
                             }
                         }
                     },
                 );
             });
 
-            // Right: Trusted devices + Manual fallback
             ui.vertical(|ui| {
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
@@ -2013,9 +2340,11 @@ impl LanBridgeApp {
                                             format!("{}\n", hex::encode(new_id.public_key_bytes())),
                                         );
                                         self.identity = new_id;
+                                        self.stop_listener();
+                                        self.start_listener(ctx);
                                         self.security_feedback =
                                             Some((true, "Создан новый ключ".to_owned()));
-                                        self.push_log("Перевыпущен ключ Ed25519 ПК".to_owned());
+                                        self.push_log("Перевыпущен ключ Ed25519 ПК (сервер перезапущен)".to_owned());
                                     }
                                 },
                             );
@@ -2129,10 +2458,11 @@ impl eframe::App for LanBridgeApp {
             self.start_listener(ctx);
         }
 
-        self.drain_events();
+        self.drain_events(ctx);
         self.auto_sync_mdns_target();
 
-        if self.listener_running || self.sending || self.recv_progress.is_some() {
+        if self.listener_running || self.sending || self.chat_syncing || self.recv_progress.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -2224,9 +2554,18 @@ impl eframe::App for LanBridgeApp {
     }
 }
 
+async fn connect_with_timeout(addr: &str, nodelay: bool) -> Result<TcpStream, String> {
+    let sock = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "таймаут подключения к iPhone (6 с)".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let _ = sock.set_nodelay(nodelay);
+    Ok(sock)
+}
+
 fn friendly_network_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
-    if lower.contains("timed out") || lower.contains("10060") {
+    if lower.contains("timed out") || lower.contains("10060") || lower.contains("таймаут") {
         "iPhone не отвечает (проверьте Wi-Fi и откройте приложение на iPhone)".to_owned()
     } else if lower.contains("refused") || lower.contains("10061") {
         "iPhone не готов к приёму (откройте вкладку «Входящие» на iPhone)".to_owned()
@@ -2339,6 +2678,8 @@ async fn handle_gui_connection(
     trusted: &TrustedPeers,
     out_dir: &Path,
     flags: &ListenerFlags,
+    chat_store: &Arc<Mutex<ChatStore>>,
+    chat_path: &Path,
     tx: &mpsc::Sender<UiEvent>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
@@ -2357,19 +2698,46 @@ async fn handle_gui_connection(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Some(Message::Text(text)) => {
-                if flags.accept_text.load(Ordering::Relaxed) {
+            Some(Message::Text(raw)) => {
+                if let Some(env) = decode_envelope(&raw) {
+                    let reply_wire = {
+                        let mut guard = chat_store
+                            .lock()
+                            .map_err(|_| "chat store poisoned".to_owned())?;
+                        guard.merge(env.messages, env.cleared_before_ms);
+                        let _ = guard.save_to_file(chat_path);
+                        if env.kind == "sync_req" {
+                            guard.encode_envelope("sync_res").ok()
+                        } else {
+                            None
+                        }
+                    };
+                    let _ = tx.send(UiEvent::ChatUpdated);
+                    if let Some(wire) = reply_wire {
+                        stream
+                            .send_message(&Message::Text(wire))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    ctx.request_repaint();
+                } else if flags.accept_text.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = chat_store.lock() {
+                        guard.append_local(&peer_fp, "iPhone", &raw);
+                        let _ = guard.save_to_file(chat_path);
+                    }
+                    let _ = tx.send(UiEvent::ChatUpdated);
                     let _ = tx.send(UiEvent::TextReceived(ReceivedText {
                         time: now_hms(),
                         peer_fp: peer_fp.clone(),
-                        text,
+                        text: raw,
                     }));
+                    ctx.request_repaint();
                 } else {
                     let _ = tx.send(UiEvent::Log(format!(
                         "Текст от {peer_fp} отклонён настройкой"
                     )));
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
             }
             Some(Message::FileOffer {
                 transfer_id,
@@ -2467,13 +2835,78 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTime(lp_system_time: *mut SystemTimeWin);
+    fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+}
+
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i64 {
+    let mut sys = std::mem::MaybeUninit::<SystemTimeWin>::uninit();
+    let mut loc = std::mem::MaybeUninit::<SystemTimeWin>::uninit();
+    let (sys, loc) = unsafe {
+        GetSystemTime(sys.as_mut_ptr());
+        GetLocalTime(loc.as_mut_ptr());
+        (sys.assume_init(), loc.assume_init())
+    };
+    let sys_min = (sys.w_hour as i64) * 60 + (sys.w_minute as i64);
+    let loc_min = (loc.w_hour as i64) * 60 + (loc.w_minute as i64);
+    let mut diff_min = loc_min - sys_min;
+    if diff_min > 14 * 60 {
+        diff_min -= 24 * 60;
+    } else if diff_min < -12 * 60 {
+        diff_min += 24 * 60;
+    }
+    diff_min * 60
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}
+
 fn now_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86_400)
-        .unwrap_or(0);
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    #[cfg(windows)]
+    {
+        let mut loc = std::mem::MaybeUninit::<SystemTimeWin>::uninit();
+        let loc = unsafe {
+            GetLocalTime(loc.as_mut_ptr());
+            loc.assume_init()
+        };
+        format!("{:02}:{:02}:{:02}", loc.w_hour, loc.w_minute, loc.w_second)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86_400)
+            .unwrap_or(0);
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+fn format_ts_hm(ts_ms: u64) -> String {
+    let utc_secs = (ts_ms / 1000) as i64;
+    let local_secs = (utc_secs + local_utc_offset_secs()).rem_euclid(86_400);
+    let h = local_secs / 3600;
+    let m = (local_secs % 3600) / 60;
+    format!("{h:02}:{m:02}")
 }

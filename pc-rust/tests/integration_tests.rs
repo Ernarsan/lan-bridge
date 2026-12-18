@@ -760,3 +760,71 @@ async fn test_one_step_qr_pairing_and_prefix_demux() {
 
     assert_eq!(server.await.unwrap().as_deref(), Some("1-step paired!"));
 }
+
+#[tokio::test]
+async fn test_bidirectional_chat_sync_over_secure_stream() {
+    use pc_rust::chat::{decode_envelope, encode_envelope, ChatMessage, ChatStore};
+
+    let (client_id, server_id, client_trust, server_trust) = make_pair();
+    let (listener, addr) = bind_loopback().await;
+
+    let mut pc_store = ChatStore::default();
+    pc_store.messages.push(ChatMessage {
+        id: "pc_offline".to_owned(),
+        ts_ms: 2_000,
+        sender_fp: server_id.fingerprint_hex(),
+        sender_name: "Win11-PC".to_owned(),
+        text: "Сообщение с ПК".to_owned(),
+    });
+
+    let mut phone_store = ChatStore::default();
+    phone_store.messages.push(ChatMessage {
+        id: "ip_offline".to_owned(),
+        ts_ms: 1_000,
+        sender_fp: client_id.fingerprint_hex(),
+        sender_name: "iPhone 15".to_owned(),
+        text: "Сообщение с iPhone".to_owned(),
+    });
+
+    let pc_store_srv = pc_store.clone();
+    let server = tokio::spawn(async move {
+        let mut srv_store = pc_store_srv;
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut s = SecureStream::accept_responder(sock, &server_id, &server_trust)
+            .await
+            .unwrap();
+        while let Some(msg) = s.recv_message().await.unwrap() {
+            if let Message::Text(raw) = msg {
+                let env = decode_envelope(&raw).expect("chat envelope");
+                srv_store.merge(env.messages, env.cleared_before_ms);
+                if env.kind == "sync_req" {
+                    let reply = encode_envelope(&srv_store.make_envelope("sync_res")).unwrap();
+                    s.send_message(&Message::Text(reply)).await.unwrap();
+                }
+            }
+        }
+        srv_store
+    });
+
+    let sock = TcpStream::connect(addr).await.unwrap();
+    let mut c = SecureStream::connect_initiator(sock, &client_id, &client_trust)
+        .await
+        .unwrap();
+    let req = phone_store.encode_envelope("sync_req").unwrap();
+    c.send_message(&Message::Text(req)).await.unwrap();
+    match c.recv_message().await.unwrap() {
+        Some(Message::Text(reply_raw)) => {
+            let env = decode_envelope(&reply_raw).unwrap();
+            assert_eq!(env.kind, "sync_res");
+            phone_store.merge(env.messages, env.cleared_before_ms);
+        }
+        other => panic!("expected sync_res Message::Text, got {other:?}"),
+    }
+    c.shutdown().await.unwrap();
+
+    let final_pc_store = server.await.unwrap();
+    assert_eq!(final_pc_store, phone_store);
+    assert_eq!(final_pc_store.messages.len(), 2);
+    assert_eq!(final_pc_store.messages[0].id, "ip_offline");
+    assert_eq!(final_pc_store.messages[1].id, "pc_offline");
+}

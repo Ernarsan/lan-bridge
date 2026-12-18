@@ -43,6 +43,7 @@ public struct ContentView: View {
             SiroccoFloatingTabBar(
                 selection: $selectedTab,
                 isListenerActive: state.isListenerActive,
+                chatCount: state.chatMessages.count,
                 inboxCount: state.receivedFiles.count + state.receivedTexts.count,
                 nearbyPeersCount: state.bonjourBrowser.peers.count
             )
@@ -68,7 +69,16 @@ public struct ContentView: View {
     private var activeScreen: some View {
         switch selectedTab {
         case .send:
-            SendScreen(onOpenScanner: { showScanner = true })
+            SendScreen(
+                onOpenScanner: { showScanner = true },
+                onOpenChat: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        selectedTab = .chat
+                    }
+                }
+            )
+        case .chat:
+            ChatScreen()
         case .inbox:
             InboxScreen()
         case .devices:
@@ -191,6 +201,7 @@ private struct PickedMediaFile: Transferable {
 private struct SendScreen: View {
     @EnvironmentObject private var state: AppState
     let onOpenScanner: () -> Void
+    let onOpenChat: () -> Void
 
     @State private var textDraft = ""
     @State private var showFileImporter = false
@@ -397,8 +408,8 @@ private struct SendScreen: View {
 
     private var textCard: some View {
         SiroccoCard(
-            title: "Быстрый текст",
-            subtitle: "Ссылки, пароли и заметки"
+            title: "Быстрый текст (в общий чат)",
+            subtitle: "Сохраняется и синхронизируется с ПК"
         ) {
             let editorShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             ZStack(alignment: .topLeading) {
@@ -435,11 +446,17 @@ private struct SendScreen: View {
                 }
                 .buttonStyle(SiroccoSecondaryButtonStyle())
 
+                Button("Чат") {
+                    SiroccoHaptics.light()
+                    onOpenChat()
+                }
+                .buttonStyle(SiroccoSecondaryButtonStyle())
+
                 Spacer()
 
                 Button {
                     SiroccoHaptics.light()
-                    state.sendText(textDraft) {
+                    state.sendChatMessage(textDraft) {
                         if state.clearTextAfterSend {
                             textDraft = ""
                         }
@@ -448,7 +465,6 @@ private struct SendScreen: View {
                     Label("Отправить", systemImage: "paperplane.fill")
                 }
                 .buttonStyle(SiroccoPrimaryButtonStyle())
-                .disabled(state.isBusy)
             }
         }
     }
@@ -506,7 +522,269 @@ private struct SendScreen: View {
     }
 }
 
-// MARK: - Tab 2: Inbox Screen
+// MARK: - Tab 2: Synchronized Chat Screen
+
+private struct ChatScreen: View {
+    @EnvironmentObject private var state: AppState
+    @State private var draft = ""
+    @State private var confirmClear = false
+
+    private static let hmFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            chatTopBar
+            chatFeed
+            chatComposer
+        }
+        .onAppear {
+            if !state.trustedDevices.isEmpty {
+                state.syncChat(silent: true)
+            }
+        }
+        .alert("Очистить общий чат?", isPresented: $confirmClear) {
+            Button("Очистить", role: .destructive) {
+                state.clearChat()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("История сообщений очистится на iPhone и синхронизируется с ПК.")
+        }
+    }
+
+    private var chatTopBar: some View {
+        HStack(spacing: 10) {
+            SiroccoStatusPill(
+                title: state.isSyncingChat
+                    ? "Синхронизация…"
+                    : "Сообщений: \(state.chatMessages.count)",
+                color: state.isSyncingChat ? SiroccoPalette.gold : SiroccoPalette.success,
+                isPulsing: state.isSyncingChat
+            )
+
+            Spacer()
+
+            Button {
+                SiroccoHaptics.light()
+                state.syncChat(silent: false)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text("Обновить")
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(SiroccoPalette.gold)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(SiroccoPalette.bgInput)
+                .overlay(Capsule().stroke(SiroccoPalette.borderInput, lineWidth: 1))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(state.isSyncingChat)
+
+            if !state.chatMessages.isEmpty {
+                Button {
+                    SiroccoHaptics.light()
+                    confirmClear = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(SiroccoPalette.danger)
+                        .frame(width: 30, height: 30)
+                        .background(SiroccoPalette.danger.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var chatFeed: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if state.chatMessages.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 30))
+                                .foregroundStyle(SiroccoPalette.gold.opacity(0.75))
+                            Text("Чат пока пуст")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(SiroccoPalette.textPrimary)
+                            Text("Напишите текст или вставьте ссылку — переписка сохранится и синхронизируется с ПК.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SiroccoPalette.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(24)
+                        .frame(maxWidth: .infinity)
+                        .background(SiroccoPalette.bgCardTop.opacity(0.75))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(SiroccoPalette.borderSubtle, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.top, 24)
+                    } else {
+                        ForEach(state.chatMessages) { msg in
+                            chatBubble(msg)
+                                .id(msg.id)
+                        }
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("CHAT_BOTTOM")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                proxy.scrollTo("CHAT_BOTTOM", anchor: .bottom)
+            }
+            .onChange(of: state.chatMessages.count) { _, _ in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("CHAT_BOTTOM", anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private func chatBubble(_ msg: ChatMessage) -> some View {
+        let isMine = msg.sender_fp == state.identity.fingerprintHex
+        let timeStr = Self.hmFormatter.string(
+            from: Date(timeIntervalSince1970: TimeInterval(msg.ts_ms) / 1000.0)
+        )
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
+        return HStack {
+            if isMine { Spacer(minLength: 44) }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(msg.sender_name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isMine ? SiroccoPalette.gold : SiroccoPalette.textSecondary)
+
+                    Text(timeStr)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SiroccoPalette.textSecondary)
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        SiroccoHaptics.light()
+                        UIPasteboard.general.string = msg.text
+                        state.showBanner(ok: true, text: "Скопировано в буфер")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(SiroccoPalette.gold)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text(msg.text)
+                    .font(.system(size: 14))
+                    .foregroundStyle(SiroccoPalette.textPrimary)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                isMine
+                    ? Color(red: 44 / 255, green: 37 / 255, blue: 25 / 255)
+                    : SiroccoPalette.bgInput
+            )
+            .overlay(
+                shape.stroke(
+                    isMine ? SiroccoPalette.gold.opacity(0.45) : SiroccoPalette.borderInput,
+                    lineWidth: 1
+                )
+            )
+            .clipShape(shape)
+
+            if !isMine { Spacer(minLength: 44) }
+        }
+    }
+
+    private var chatComposer: some View {
+        let fieldShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return HStack(alignment: .bottom, spacing: 8) {
+            Button {
+                SiroccoHaptics.light()
+                if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                    draft = draft.isEmpty ? clip : "\(draft)\n\(clip)"
+                } else {
+                    state.showBanner(ok: false, text: "Буфер обмена пуст")
+                }
+            } label: {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SiroccoPalette.gold)
+                    .frame(width: 38, height: 38)
+                    .background(SiroccoPalette.bgInput)
+                    .overlay(Circle().stroke(SiroccoPalette.borderInput, lineWidth: 1))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+
+            TextField(
+                "",
+                text: $draft,
+                prompt: Text("Сообщение в общий чат…").foregroundStyle(SiroccoPalette.textSecondary),
+                axis: .vertical
+            )
+            .lineLimit(1...4)
+            .font(.system(size: 14))
+            .foregroundStyle(SiroccoPalette.textPrimary)
+            .tint(SiroccoPalette.gold)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(SiroccoPalette.bgInput)
+            .overlay(fieldShape.stroke(SiroccoPalette.borderInput, lineWidth: 1))
+            .clipShape(fieldShape)
+
+            Button {
+                SiroccoHaptics.light()
+                let pending = draft
+                state.sendChatMessage(pending) {
+                    draft = ""
+                }
+            } label: {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(SiroccoPalette.textOnGold)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        LinearGradient(
+                            colors: [SiroccoPalette.goldBright, SiroccoPalette.gold],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .clipShape(Circle())
+                    .shadow(color: SiroccoPalette.gold.opacity(0.28), radius: 6, x: 0, y: 2)
+            }
+            .buttonStyle(.plain)
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(SiroccoPalette.bgChrome.opacity(0.95))
+    }
+}
+
+// MARK: - Tab 3: Inbox Screen
 
 private struct InboxScreen: View {
     @EnvironmentObject private var state: AppState

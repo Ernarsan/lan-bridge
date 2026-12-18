@@ -98,21 +98,38 @@ public enum BonjourListenerEvent {
 }
 
 /// TCP + Bonjour (`_drop._tcp`) Responder accepting mutually authenticated transfers.
-public final class BonjourListener {
+public final class BonjourListener: @unchecked Sendable {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.lanbridge.bonjour.listener")
+    private let stateLock = NSLock()
     private var activeConnections: [ObjectIdentifier: SecureConnection] = [:]
+    private var trustedPublicKeys: Set<Data> = []
 
     public init() {}
+
+    public func updateTrustedPublicKeys(_ keys: Set<Data>) {
+        stateLock.lock()
+        trustedPublicKeys = keys
+        stateLock.unlock()
+    }
+
+    private func currentTrustedKeys() -> Set<Data> {
+        stateLock.lock()
+        let copy = trustedPublicKeys
+        stateLock.unlock()
+        return copy
+    }
 
     public func start(
         deviceName: String,
         identity: IdentityKeyPair,
         trustedPublicKeys: Set<Data>,
         outputDirectory: URL,
+        onChatSync: (@Sendable (ChatEnvelope) -> ChatEnvelope)? = nil,
         onEvent: @escaping @Sendable (BonjourListenerEvent) -> Void
     ) {
         stop()
+        updateTrustedPublicKeys(trustedPublicKeys)
 
         do {
             let params = SecureConnection.tcpParameters()
@@ -155,8 +172,8 @@ public final class BonjourListener {
                     await self.handleConnection(
                         conn,
                         identity: identity,
-                        trustedPublicKeys: trustedPublicKeys,
                         outputDirectory: outputDirectory,
+                        onChatSync: onChatSync,
                         onEvent: onEvent
                     )
                 }
@@ -172,29 +189,37 @@ public final class BonjourListener {
     public func stop() {
         listener?.cancel()
         listener = nil
-        for conn in activeConnections.values {
+        stateLock.lock()
+        let connections = Array(activeConnections.values)
+        activeConnections.removeAll()
+        stateLock.unlock()
+        for conn in connections {
             conn.close()
         }
-        activeConnections.removeAll()
     }
 
     private func handleConnection(
         _ rawConn: NWConnection,
         identity: IdentityKeyPair,
-        trustedPublicKeys: Set<Data>,
         outputDirectory: URL,
+        onChatSync: (@Sendable (ChatEnvelope) -> ChatEnvelope)?,
         onEvent: @escaping @Sendable (BonjourListenerEvent) -> Void
     ) async {
         do {
+            let trusted = currentTrustedKeys()
             let secure = try await SecureConnection.acceptResponder(
                 connection: rawConn,
                 identity: identity,
-                trustedPublicKeys: trustedPublicKeys
+                trustedPublicKeys: trusted
             )
             let key = ObjectIdentifier(secure)
+            stateLock.lock()
             activeConnections[key] = secure
+            stateLock.unlock()
             defer {
+                stateLock.lock()
                 activeConnections.removeValue(forKey: key)
+                stateLock.unlock()
                 secure.close()
             }
 
@@ -206,7 +231,15 @@ public final class BonjourListener {
                 case .ping(let ts):
                     try await secure.sendMessage(.pong(timestamp: ts))
                 case .text(let text):
-                    onEvent(.textReceived(peerFingerprint: peerFP, text: text))
+                    if let env = ChatProtocol.decodeEnvelope(text), let onChatSync {
+                        let reply = onChatSync(env)
+                        if env.kind == "sync_req" {
+                            let replyWire = try ChatProtocol.encodeEnvelope(reply)
+                            try await secure.sendMessage(.text(replyWire))
+                        }
+                    } else {
+                        onEvent(.textReceived(peerFingerprint: peerFP, text: text))
+                    }
                 case .fileOffer(let tid, let name, let size, let chunkSize, let sha):
                     onEvent(.log("Приём файла \(name) (\(size) байт)..."))
                     let offer = FileOfferInfo(

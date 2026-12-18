@@ -403,7 +403,6 @@ where
                     return Err(TransferError::Io(err));
                 }
                 part_file.flush().await?;
-                part_file.sync_data().await?;
 
                 bytes_received += data.len() as u64;
                 chunks_received += 1;

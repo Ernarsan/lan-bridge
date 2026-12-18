@@ -272,7 +272,6 @@ public enum FileTransfer {
                 }
                 do {
                     try handle.write(contentsOf: data)
-                    try handle.synchronize()
                 } catch {
                     try? await connection.sendMessage(
                         .error(code: .diskFull, message: error.localizedDescription)

@@ -640,6 +640,7 @@ public struct SiroccoToastView: View {
 
 public enum SiroccoTabItem: String, CaseIterable, Identifiable {
     case send
+    case chat
     case inbox
     case devices
 
@@ -648,6 +649,7 @@ public enum SiroccoTabItem: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .send: return "Отправить"
+        case .chat: return "Чат"
         case .inbox: return "Входящие"
         case .devices: return "Устройства"
         }
@@ -655,7 +657,8 @@ public enum SiroccoTabItem: String, CaseIterable, Identifiable {
 
     public var subtitle: String {
         switch self {
-        case .send: return "Файлы, фото, видео и текст на ПК"
+        case .send: return "Файлы, фото и видео на ПК"
+        case .chat: return "Синхронизированный чат (iPhone ⇄ ПК)"
         case .inbox: return "Полученные файлы и сообщения"
         case .devices: return "QR-подключение и настройки"
         }
@@ -664,6 +667,7 @@ public enum SiroccoTabItem: String, CaseIterable, Identifiable {
     public var symbol: String {
         switch self {
         case .send: return "paperplane.fill"
+        case .chat: return "bubble.left.and.bubble.right.fill"
         case .inbox: return "tray.and.arrow.down.fill"
         case .devices: return "qrcode"
         }
@@ -673,6 +677,7 @@ public enum SiroccoTabItem: String, CaseIterable, Identifiable {
 public struct SiroccoFloatingTabBar: View {
     @Binding public var selection: SiroccoTabItem
     public var isListenerActive: Bool
+    public var chatCount: Int
     public var inboxCount: Int
     public var nearbyPeersCount: Int
 
@@ -681,11 +686,13 @@ public struct SiroccoFloatingTabBar: View {
     public init(
         selection: Binding<SiroccoTabItem>,
         isListenerActive: Bool,
+        chatCount: Int = 0,
         inboxCount: Int = 0,
         nearbyPeersCount: Int = 0
     ) {
         self._selection = selection
         self.isListenerActive = isListenerActive
+        self.chatCount = chatCount
         self.inboxCount = inboxCount
         self.nearbyPeersCount = nearbyPeersCount
     }

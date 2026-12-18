@@ -416,4 +416,35 @@ final class LANBridgeVectorTests: XCTestCase {
         XCTAssertEqual(FileTransfer.alignedResumeOffset(partLen: 5_500_000, fileSize: 5_500_000, chunkSize: cs), 5 * 1_048_576)
         XCTAssertEqual(FileTransfer.alignedResumeOffset(partLen: 2 * 1_048_576, fileSize: 2 * 1_048_576, chunkSize: cs), 2 * 1_048_576)
     }
+
+    func testChatEnvelopeAndCRDTMerge() throws {
+        var pc = ChatStoreData(
+            messages: [
+                ChatMessage(id: "m1", ts_ms: 1000, sender_fp: "pc1", sender_name: "PC", text: "Привет"),
+                ChatMessage(id: "m2", ts_ms: 3000, sender_fp: "pc1", sender_name: "PC", text: "После очистки"),
+            ],
+            cleared_before_ms: 0
+        )
+        var phone = ChatStoreData(
+            messages: [
+                ChatMessage(id: "m1", ts_ms: 1000, sender_fp: "pc1", sender_name: "PC", text: "Привет"),
+                ChatMessage(id: "m3", ts_ms: 2500, sender_fp: "ip1", sender_name: "iPhone", text: "С iPhone"),
+            ],
+            cleared_before_ms: 1500
+        )
+
+        let wire = try phone.encodeEnvelope(kind: "sync_req")
+        XCTAssertTrue(wire.hasPrefix(ChatProtocol.prefix))
+        let decoded = try XCTUnwrap(ChatProtocol.decodeEnvelope(wire))
+        XCTAssertEqual(decoded.kind, "sync_req")
+        XCTAssertEqual(decoded.cleared_before_ms, 1500)
+        XCTAssertEqual(decoded.messages.map(\.id), ["m3"])
+
+        pc.merge(remoteMessages: decoded.messages, remoteClearedBeforeMs: decoded.cleared_before_ms)
+        phone.merge(remoteMessages: pc.messages, remoteClearedBeforeMs: pc.cleared_before_ms)
+
+        XCTAssertEqual(pc, phone)
+        XCTAssertEqual(pc.messages.map(\.id), ["m3", "m2"])
+        XCTAssertNil(ChatProtocol.decodeEnvelope("просто текст"))
+    }
 }

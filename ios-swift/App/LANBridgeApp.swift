@@ -21,6 +21,60 @@ public struct ReceivedFileItem: Identifiable {
     public let url: URL
 }
 
+public final class ChatPersistenceBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let fileURL: URL
+    private var store: ChatStoreData
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+        self.store = ChatStoreData.load(from: fileURL)
+    }
+
+    public func currentMessages() -> [ChatMessage] {
+        lock.lock()
+        let msgs = store.messages
+        lock.unlock()
+        return msgs
+    }
+
+    @discardableResult
+    public func appendLocal(senderFP: String, senderName: String, text: String) -> [ChatMessage] {
+        lock.lock()
+        store.appendLocal(senderFP: senderFP, senderName: senderName, text: text)
+        store.save(to: fileURL)
+        let msgs = store.messages
+        lock.unlock()
+        return msgs
+    }
+
+    public func mergeAndMakeReply(remote: ChatEnvelope) -> (messages: [ChatMessage], reply: ChatEnvelope) {
+        lock.lock()
+        store.merge(remoteMessages: remote.messages, remoteClearedBeforeMs: remote.cleared_before_ms)
+        store.save(to: fileURL)
+        let msgs = store.messages
+        let reply = store.makeEnvelope(kind: "sync_res")
+        lock.unlock()
+        return (msgs, reply)
+    }
+
+    public func encodeSyncRequest() throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return try store.encodeEnvelope(kind: "sync_req")
+    }
+
+    @discardableResult
+    public func clearNow() -> [ChatMessage] {
+        lock.lock()
+        store.clearNow()
+        store.save(to: fileURL)
+        let msgs = store.messages
+        lock.unlock()
+        return msgs
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     @Published public var identity: IdentityKeyPair
@@ -40,18 +94,21 @@ public final class AppState: ObservableObject {
 
     @Published public var isBusy: Bool = false
     @Published public var isPairing: Bool = false
+    @Published public var isSyncingChat: Bool = false
     @Published public var progressFraction: Double?
     @Published public var progressDetail: String?
     @Published public var statusDetail: String?
     @Published public var statusBanner: (ok: Bool, text: String)?
     @Published public var lastPingRTT: String?
 
+    @Published public var chatMessages: [ChatMessage] = []
     @Published public var receivedTexts: [ReceivedTextItem] = []
     @Published public var receivedFiles: [ReceivedFileItem] = []
     @Published public var logs: [String] = []
 
     public let bonjourBrowser = BonjourBrowser()
     private let bonjourListener = BonjourListener()
+    private let chatBox: ChatPersistenceBox
     private var cancellables: Set<AnyCancellable> = []
     private var toastDismissTask: Task<Void, Never>?
 
@@ -61,6 +118,14 @@ public final class AppState: ObservableObject {
         self.deviceName = UIDevice.current.name
         let loadedPeers = KeychainStore.loadTrustedDevices()
         self.trustedDevices = loadedPeers
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let chatFileURL = docs.appendingPathComponent("LANBridge", isDirectory: true)
+            .appendingPathComponent("chat_history.json")
+        let box = ChatPersistenceBox(fileURL: chatFileURL)
+        self.chatBox = box
+        self.chatMessages = box.currentMessages()
 
         if let first = loadedPeers.first {
             if let h = first.lastHost, !h.isEmpty {
@@ -92,10 +157,10 @@ public final class AppState: ObservableObject {
     }
 
     private func autoSelectMatchingBonjourPeer(_ peers: [DiscoveredBonjourPeer]) {
-        guard !peers.isEmpty else { return }
-        if let current = selectedBonjourPeer, peers.contains(current) {
-            return
+        if let current = selectedBonjourPeer, !peers.contains(current) {
+            selectedBonjourPeer = nil
         }
+        guard !peers.isEmpty, selectedBonjourPeer == nil else { return }
         let trustedFPs = Set(trustedDevices.map { $0.fingerprintHex })
         if let matched = peers.first(where: { trustedFPs.contains($0.fingerprint) }) {
             selectedBonjourPeer = matched
@@ -223,6 +288,7 @@ public final class AppState: ObservableObject {
                         self.statusDetail = nil
                         self.showBanner(ok: true, text: "Подключено к \(resolvedName)! Можно отправлять файлы")
                         self.appendLog("Двустороннее QR-сопряжение с \(resolvedName) завершено")
+                        self.syncChat(silent: true)
                     }
                 } catch {
                     await MainActor.run {
@@ -279,6 +345,7 @@ public final class AppState: ObservableObject {
         }
 
         KeychainStore.saveTrustedDevices(trustedDevices)
+        bonjourListener.updateTrustedPublicKeys(trustedPublicKeySet)
         return resolvedName
     }
 
@@ -302,6 +369,7 @@ public final class AppState: ObservableObject {
     public func removeTrustedDevice(at offsets: IndexSet) {
         trustedDevices.remove(atOffsets: offsets)
         KeychainStore.saveTrustedDevices(trustedDevices)
+        bonjourListener.updateTrustedPublicKeys(trustedPublicKeySet)
     }
 
     public func regenerateIdentity() {
@@ -330,11 +398,19 @@ public final class AppState: ObservableObject {
             return
         }
 
+        let box = chatBox
         bonjourListener.start(
             deviceName: deviceName,
             identity: identity,
             trustedPublicKeys: trusted,
-            outputDirectory: outputDirectory
+            outputDirectory: outputDirectory,
+            onChatSync: { [weak self] remoteEnv in
+                let (msgs, reply) = box.mergeAndMakeReply(remote: remoteEnv)
+                Task { @MainActor [weak self] in
+                    self?.chatMessages = msgs
+                }
+                return reply
+            }
         ) { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -357,9 +433,11 @@ public final class AppState: ObservableObject {
                 case .log(let line):
                     self.appendLog(line)
                 case .textReceived(let fp, let text):
+                    let msgs = self.chatBox.appendLocal(senderFP: fp, senderName: "ПК", text: text)
+                    self.chatMessages = msgs
                     let item = ReceivedTextItem(time: Self.nowHMS(), peerFingerprint: fp, text: text)
                     self.receivedTexts.insert(item, at: 0)
-                    self.showBanner(ok: true, text: "Получен текст от \(fp)")
+                    self.showBanner(ok: true, text: "Получено сообщение от \(fp)")
                     self.appendLog("Получен текст (\(text.utf8.count) Б) от \(fp)")
                 case .fileProgress(let name, let done, let total):
                     if self.keepScreenAwake {
@@ -466,32 +544,51 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func sendText(_ text: String, onSuccess: @escaping () -> Void) {
+    public func sendChatMessage(_ text: String, onSent: @escaping () -> Void) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            showBanner(ok: false, text: "Введите текст для отправки")
+            showBanner(ok: false, text: "Введите текст сообщения")
             return
         }
-        guard !isBusy else { return }
+        chatMessages = chatBox.appendLocal(
+            senderFP: identity.fingerprintHex,
+            senderName: deviceName,
+            text: trimmed
+        )
+        onSent()
+
+        if trustedPublicKeySet.isEmpty {
+            showBanner(ok: true, text: "Сохранено в чате (подключите ПК для синхронизации)")
+            return
+        }
+        syncChat(silent: false)
+    }
+
+    public func syncChat(silent: Bool = false) {
+        guard !isSyncingChat else { return }
         let trusted = trustedPublicKeySet
         guard !trusted.isEmpty else {
-            showBanner(ok: false, text: "Добавьте ПК во вкладке «Устройства»")
+            if !silent {
+                showBanner(ok: false, text: "Добавьте ПК во вкладке «Устройства»")
+            }
             return
         }
         let endpoint: NWEndpoint
         do {
             endpoint = try resolveTargetEndpoint()
         } catch {
-            showBanner(ok: false, text: error.localizedDescription)
+            if !silent {
+                showBanner(ok: false, text: error.localizedDescription)
+            }
             return
         }
 
-        isBusy = true
-        dismissBanner()
+        isSyncingChat = true
         let id = identity
+        let box = chatBox
 
         Task {
-            defer { Task { @MainActor in self.isBusy = false } }
+            defer { Task { @MainActor in self.isSyncingChat = false } }
             do {
                 let conn = try await SecureConnection.connectInitiator(
                     endpoint: endpoint,
@@ -499,20 +596,43 @@ public final class AppState: ObservableObject {
                     trustedPublicKeys: trusted
                 )
                 defer { conn.close() }
-                try await conn.sendMessage(.text(text))
-                let byteCount = text.utf8.count
-                await MainActor.run {
-                    self.showBanner(ok: true, text: "Текст отправлен (\(byteCount) Б)")
-                    self.appendLog("Отправлен текст (\(byteCount) Б) на \(conn.peerFingerprint)")
-                    onSuccess()
+
+                let reqWire = try box.encodeSyncRequest()
+                try await conn.sendMessage(.text(reqWire))
+
+                if case .text(let replyRaw) = try await conn.recvMessage(),
+                   let replyEnv = ChatProtocol.decodeEnvelope(replyRaw)
+                {
+                    let (msgs, _) = box.mergeAndMakeReply(remote: replyEnv)
+                    await MainActor.run {
+                        self.chatMessages = msgs
+                        if !silent {
+                            self.showBanner(ok: true, text: "Чат синхронизирован (\(msgs.count))")
+                        }
+                        self.appendLog("Чат синхронизирован с \(conn.peerFingerprint) (\(msgs.count) сообщ.)")
+                    }
                 }
             } catch {
                 await MainActor.run {
-                    self.showBanner(ok: false, text: error.localizedDescription)
-                    self.appendLog("Ошибка отправки текста: \(error.localizedDescription)")
+                    if !silent {
+                        self.showBanner(ok: false, text: Self.friendlyErrorText(error))
+                    }
+                    self.appendLog("Синхронизация чата: \(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    public func clearChat() {
+        chatMessages = chatBox.clearNow()
+        showBanner(ok: true, text: "Чат очищен")
+        if !trustedPublicKeySet.isEmpty {
+            syncChat(silent: true)
+        }
+    }
+
+    public func sendText(_ text: String, onSuccess: @escaping () -> Void) {
+        sendChatMessage(text, onSent: onSuccess)
     }
 
     public func sendFile(url: URL, deleteTempAfter: Bool = false) {
