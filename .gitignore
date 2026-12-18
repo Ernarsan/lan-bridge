@@ -1,0 +1,9 @@
+pc-rust/target/
+*.exe
+*.ipa
+build/
+dist/
+ios-swift/*.xcodeproj/
+ios-swift/*.xcworkspace/
+.DS_Store
+Thumbs.db

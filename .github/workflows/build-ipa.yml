@@ -1,0 +1,86 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify cross-platform test vectors
+        run: |
+          test -f test-vectors/lanbridge_v1_vectors.json
+          python3 -m json.tool test-vectors/lanbridge_v1_vectors.json > /dev/null
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode project
+        run: |
+          cd ios-swift
+          xcodegen generate
+
+      - name: Run XCTest suite against Rust test vectors
+        run: |
+          SIM_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              raise SystemExit("No available iPhone simulator found")
+          print(candidates[0][2])
+          PY
+          )
+          echo "Using iOS Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project ios-swift/LANBridge.xcodeproj \
+            -scheme LANBridge \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build unsigned iphoneos Release app
+        run: |
+          xcodebuild build \
+            -project ios-swift/LANBridge.xcodeproj \
+            -scheme LANBridge \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned .ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LANBridge.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/LANBridge.app
+          (cd build/ipa && zip -r -y ../LANBridge-unsigned.ipa Payload)
+          ls -lh build/LANBridge-unsigned.ipa
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LANBridge-unsigned-ipa
+          path: build/LANBridge-unsigned.ipa
+          if-no-files-found: error
