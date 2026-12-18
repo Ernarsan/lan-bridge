@@ -69,6 +69,27 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      - name: Verify compiled Info.plist keys
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          plist_path = "build/DerivedData/Build/Products/Release-iphoneos/LANBridge.app/Info.plist"
+          with open(plist_path, "rb") as f:
+              p = plistlib.load(f)
+          cam = p.get("NSCameraUsageDescription")
+          assert isinstance(cam, str) and len(cam.strip()) > 0, f"Missing NSCameraUsageDescription: {cam!r}"
+          net = p.get("NSLocalNetworkUsageDescription")
+          assert isinstance(net, str) and len(net.strip()) > 0, f"Missing NSLocalNetworkUsageDescription: {net!r}"
+          assert "_drop._tcp" in p.get("NSBonjourServices", []), f"Missing _drop._tcp in NSBonjourServices: {p.get('NSBonjourServices')!r}"
+          assert "UILaunchScreen" in p, "Missing UILaunchScreen (app would run letterboxed)"
+          assert "audio" in p.get("UIBackgroundModes", []), f"Missing audio in UIBackgroundModes: {p.get('UIBackgroundModes')!r}"
+          assert p.get("UIFileSharingEnabled") is True, f"Expected UIFileSharingEnabled True, got {p.get('UIFileSharingEnabled')!r}"
+          assert p.get("LSSupportsOpeningDocumentsInPlace") is True, f"Expected LSSupportsOpeningDocumentsInPlace True, got {p.get('LSSupportsOpeningDocumentsInPlace')!r}"
+          assert p.get("CFBundleDisplayName") == "LAN Bridge", f"Unexpected CFBundleDisplayName: {p.get('CFBundleDisplayName')!r}"
+          assert p.get("CFBundleShortVersionString") == "0.5.0", f"Unexpected CFBundleShortVersionString: {p.get('CFBundleShortVersionString')!r}"
+          print("Verified compiled Info.plist keys OK:", sorted(["NSCameraUsageDescription", "NSLocalNetworkUsageDescription", "NSBonjourServices", "UILaunchScreen", "UIBackgroundModes", "UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace", "CFBundleDisplayName", "CFBundleShortVersionString"]))
+          PY
+
       - name: Package unsigned .ipa
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LANBridge.app"

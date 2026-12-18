@@ -540,6 +540,7 @@ public struct SiroccoStatusPill: View {
                 .stroke(color.opacity(0.4), lineWidth: 1)
         )
         .clipShape(Capsule(style: .continuous))
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

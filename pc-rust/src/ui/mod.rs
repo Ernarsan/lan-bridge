@@ -164,6 +164,7 @@ struct LanBridgeApp {
     chat_syncing: bool,
     chat_status: Option<(bool, String)>,
     chat_clear_confirm: bool,
+    last_copied_msg: Option<(String, Instant)>,
 
     sending: bool,
     send_progress: Option<(u64, u64)>,
@@ -280,6 +281,7 @@ impl LanBridgeApp {
             chat_syncing: false,
             chat_status: None,
             chat_clear_confirm: false,
+            last_copied_msg: None,
             sending: false,
             send_progress: None,
             send_status: None,
@@ -1770,6 +1772,18 @@ impl LanBridgeApp {
                         if sirocco_button(ui, sync_lbl, false).clicked() && !self.chat_syncing {
                             self.trigger_sync_chat(ctx, false);
                         }
+                        if !self.chat_messages.is_empty()
+                            && sirocco_button(ui, "Копировать всё", false).clicked()
+                        {
+                            let full = self
+                                .chat_messages
+                                .iter()
+                                .map(|m| format!("[{}] {}: {}", format_ts_hm(m.ts_ms), m.sender_name, m.text))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ctx.copy_text(full);
+                            self.chat_status = Some((true, "Весь чат скопирован".to_owned()));
+                        }
                     });
                 });
             });
@@ -1779,6 +1793,7 @@ impl LanBridgeApp {
         // Chat messages feed filling middle space
         let composer_reserve = 74.0;
         let feed_h = (ui.available_height() - composer_reserve).max(160.0);
+        let mut copy_clicked: Option<(String, String)> = None;
         egui::Frame::new()
             .fill(Color32::from_rgb(18, 16, 15))
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1808,6 +1823,13 @@ impl LanBridgeApp {
                             for msg in &self.chat_messages {
                                 let is_mine = msg.sender_fp == my_fp;
                                 let time_str = format_ts_hm(msg.ts_ms);
+                                let is_copied = self
+                                    .last_copied_msg
+                                    .as_ref()
+                                    .is_some_and(|(id, t)| id == &msg.id && t.elapsed() < Duration::from_secs(2));
+                                if is_copied {
+                                    ctx.request_repaint_after(Duration::from_millis(250));
+                                }
                                 let bubble_fill = if is_mine {
                                     Color32::from_rgb(44, 37, 25)
                                 } else {
@@ -1852,28 +1874,20 @@ impl LanBridgeApp {
                                                                 .size(10.5)
                                                                 .color(TEXT_SECONDARY),
                                                         );
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("Копировать")
-                                                                        .size(10.5)
-                                                                        .color(ACCENT_GOLD),
-                                                                )
-                                                                .frame(false),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            ctx.copy_text(msg.text.clone());
-                                                            self.chat_status = Some((
-                                                                true,
-                                                                "Скопировано в буфер".to_owned(),
-                                                            ));
+                                                        ui.add_space(6.0);
+                                                        if compact_copy_button(ui, is_copied).clicked() {
+                                                            copy_clicked = Some((msg.id.clone(), msg.text.clone()));
                                                         }
                                                     });
-                                                    ui.label(
-                                                        egui::RichText::new(&msg.text)
-                                                            .size(13.0)
-                                                            .color(TEXT_PRIMARY),
+                                                    ui.add_space(2.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&msg.text)
+                                                                .size(13.0)
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .wrap()
+                                                        .selectable(true),
                                                     );
                                                 },
                                             );
@@ -1883,6 +1897,12 @@ impl LanBridgeApp {
                         }
                     });
             });
+
+        if let Some((id, text)) = copy_clicked {
+            ctx.copy_text(text);
+            self.last_copied_msg = Some((id, Instant::now()));
+            self.chat_status = Some((true, "Сообщение скопировано".to_owned()));
+        }
 
         ui.add_space(10.0);
 
@@ -2614,6 +2634,49 @@ fn friendly_network_error(raw: &str) -> String {
     } else {
         raw.to_owned()
     }
+}
+
+fn compact_copy_button(ui: &mut egui::Ui, copied: bool) -> egui::Response {
+    let label = if copied {
+        "Скопировано ✓"
+    } else {
+        "Копировать"
+    };
+    let fg = if copied { SUCCESS } else { ACCENT_GOLD };
+    let border = if copied {
+        SUCCESS.linear_multiply(0.65)
+    } else {
+        ACCENT_GOLD.linear_multiply(0.55)
+    };
+    let fill = if copied {
+        Color32::from_rgb(24, 42, 31)
+    } else {
+        BG_CARD
+    };
+    let font = FontId::new(11.0, semibold_family());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let desired = galley.size() + Vec2::new(16.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let actual_fill = if resp.hovered() && !copied {
+            BG_INPUT
+        } else {
+            fill
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), actual_fill);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn window_icon_btn(ui: &mut egui::Ui, symbol: &str, close: bool, tip: &str) -> egui::Response {

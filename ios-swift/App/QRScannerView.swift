@@ -370,7 +370,9 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
                 }
             }
         default:
-            onFailure?("Нет доступа к камере. Разрешите доступ в Настройках → LAN Bridge.")
+            DispatchQueue.main.async { [weak self] in
+                self?.onFailure?("Нет доступа к камере. Разрешите доступ в Настройках → LAN Bridge.")
+            }
         }
     }
 
@@ -406,28 +408,55 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
 
     private func configureSession() {
         guard let device = AVCaptureDevice.default(for: .video) else {
-            onFailure?("Камера недоступна на этом устройстве.")
+            DispatchQueue.main.async { [weak self] in
+                self?.onFailure?("Камера недоступна на этом устройстве.")
+            }
             return
         }
         captureDevice = device
-        onTorchAvailability?(device.hasTorch)
+        let hasTorch = device.hasTorch
+        DispatchQueue.main.async { [weak self] in
+            self?.onTorchAvailability?(hasTorch)
+        }
+
+        session.automaticallyConfiguresApplicationAudioSession = false
+        session.beginConfiguration()
+        var committed = false
+        defer {
+            if !committed {
+                session.commitConfiguration()
+            }
+        }
 
         do {
             let input = try AVCaptureDeviceInput(device: device)
             guard session.canAddInput(input) else {
-                onFailure?("Не удалось подключить камеру.")
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFailure?("Не удалось подключить камеру.")
+                }
                 return
             }
             session.addInput(input)
 
             let output = AVCaptureMetadataOutput()
             guard session.canAddOutput(output) else {
-                onFailure?("Не удалось настроить сканер QR.")
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFailure?("Не удалось настроить сканер QR.")
+                }
                 return
             }
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: .main)
+            guard output.availableMetadataObjectTypes.contains(.qr) else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFailure?("Сканирование QR не поддерживается камерой этого устройства.")
+                }
+                return
+            }
             output.metadataObjectTypes = [.qr]
+
+            session.commitConfiguration()
+            committed = true
 
             let preview = AVCaptureVideoPreviewLayer(session: session)
             preview.videoGravity = .resizeAspectFill
@@ -439,7 +468,9 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
                 session.startRunning()
             }
         } catch {
-            onFailure?("Ошибка камеры: \(error.localizedDescription)")
+            DispatchQueue.main.async { [weak self] in
+                self?.onFailure?("Ошибка камеры: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -456,6 +487,11 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
             return
         }
         didEmit = true
+        DispatchQueue.global(qos: .userInitiated).async { [session] in
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
         SiroccoHaptics.success()
         onCode?(value)
     }
